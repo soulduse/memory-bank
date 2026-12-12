@@ -22,6 +22,7 @@ export interface ConversationExchange {
     cwd?: string;
     gitBranch?: string;
     claudeVersion?: string;
+    model?: string;
     thinkingLevel?: string;
     thinkingDisabled?: boolean;
     thinkingTriggers?: string;

@@ -6,9 +6,13 @@ import { createArchiveReadStream } from './archive-io.js';
 interface JSONLMessage {
   type: string;
   message?: {
+    model?: string;
     role: 'user' | 'assistant';
     content: string | Array<any>;
   };
+  codingAgent?: string;
+  effort?: string;
+  reasoning_effort?: string;
   timestamp?: string;
   uuid?: string;
   parentUuid?: string;
@@ -49,6 +53,8 @@ export async function parseConversation(
     cwd?: string;
     gitBranch?: string;
     claudeVersion?: string;
+    model?: string;
+    codingAgent?: string;
     thinkingLevel?: string;
     thinkingDisabled?: boolean;
     thinkingTriggers?: string;
@@ -83,6 +89,8 @@ export async function parseConversation(
         cwd: currentExchange.cwd,
         gitBranch: currentExchange.gitBranch,
         claudeVersion: currentExchange.claudeVersion,
+        model: currentExchange.model,
+        codingAgent: currentExchange.codingAgent,
         thinkingLevel: currentExchange.thinkingLevel,
         thinkingDisabled: currentExchange.thinkingDisabled,
         thinkingTriggers: currentExchange.thinkingTriggers,
@@ -185,12 +193,20 @@ export async function parseConversation(
           cwd: parsed.cwd,
           gitBranch: parsed.gitBranch,
           claudeVersion: parsed.version,
-          thinkingLevel: parsed.thinkingMetadata?.level,
+          codingAgent: parsed.codingAgent,
+          thinkingLevel: parsed.effort ?? parsed.reasoning_effort ?? parsed.thinkingMetadata?.level,
           thinkingDisabled: parsed.thinkingMetadata?.disabled,
           thinkingTriggers: parsed.thinkingMetadata?.triggers ? JSON.stringify(parsed.thinkingMetadata.triggers) : undefined,
           toolCalls: []
         };
       } else if (parsed.message.role === 'assistant' && currentExchange) {
+        // Attribute the exchange to its last response, never the session default.
+        const model = parsed.message.model;
+        if (typeof model === 'string' && model && model !== '<synthetic>') {
+          currentExchange.model = model;
+        }
+        const effort = parsed.effort ?? parsed.reasoning_effort ?? parsed.thinkingMetadata?.level;
+        if (typeof effort === 'string') currentExchange.thinkingLevel = effort;
         // Accumulate assistant messages
         if (text.trim()) {
           currentExchange.assistantMessages.push(text);

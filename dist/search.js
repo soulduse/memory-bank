@@ -104,6 +104,14 @@ export async function searchConversations(query, options = {}) {
             filterParts.push(`e.coding_agent = ?`);
             filterParams.push(coding_agent);
         }
+        if (options.model) {
+            filterParts.push('e.model = ?');
+            filterParams.push(options.model);
+        }
+        if (options.effort) {
+            filterParts.push('e.thinking_level = ?');
+            filterParams.push(options.effort);
+        }
         const timeClause = filterParts.length > 0 ? `AND ${filterParts.join(' AND ')}` : '';
         const timeParams = filterParams;
         if (mode === 'vector' || mode === 'both') {
@@ -123,7 +131,7 @@ export async function searchConversations(query, options = {}) {
             e.archive_path,
             e.line_start,
             e.line_end,
-            e.coding_agent,
+            e.coding_agent, e.model, e.thinking_level,
             vec.distance
           FROM vec_exchanges AS vec
           JOIN exchanges AS e ON vec.id = e.id
@@ -170,7 +178,7 @@ export async function searchConversations(query, options = {}) {
           e.archive_path,
           e.line_start,
           e.line_end,
-          e.coding_agent`;
+          e.coding_agent, e.model, e.thinking_level`;
             let textResults = [];
             // FTS5 (BM25-ranked) — replaces the O(rows) LIKE full scan. Build a safe
             // MATCH expression by quoting each whitespace token (neutralizes FTS5
@@ -452,6 +460,8 @@ export async function searchConversations(query, options = {}) {
             archivePath: row.archive_path,
             lineStart: row.line_start,
             lineEnd: row.line_end,
+            model: row.model ?? undefined,
+            thinkingLevel: row.thinking_level ?? undefined,
             codingAgent: row.coding_agent || 'claude-code',
         };
         // Try to load summary if available
@@ -547,7 +557,7 @@ export async function formatResults(results) {
         const simPct = result.similarity !== undefined ? Math.round(result.similarity * 100) : null;
         // Header with match percentage and coding agent
         const agent = result.exchange.codingAgent || 'claude-code';
-        const agentTag = agent !== 'claude-code' ? ` @${agent}` : '';
+        const agentTag = ` @${agent} · ${result.exchange.model ?? 'unknown'} · ${result.exchange.thinkingLevel ?? 'unknown'}`;
         output += `${index + 1}. [${result.exchange.project}, ${date}${agentTag}]`;
         if (simPct !== null) {
             output += ` - ${simPct}% match`;
@@ -697,7 +707,7 @@ export async function formatMultiConceptResults(results, concepts) {
         const date = new Date(result.exchange.timestamp).toISOString().split('T')[0];
         const avgPct = Math.round(result.averageSimilarity * 100);
         // Header with average match percentage
-        output += `${index + 1}. [${result.exchange.project}, ${date}] - ${avgPct}% avg match\n`;
+        output += `${index + 1}. [${result.exchange.project}, ${date} @${result.exchange.codingAgent ?? 'claude-code'} · ${result.exchange.model ?? 'unknown'} · ${result.exchange.thinkingLevel ?? 'unknown'}] - ${avgPct}% avg match\n`;
         // Show individual concept scores
         const scores = result.conceptSimilarities
             .map((sim, i) => `${concepts[i]}: ${Math.round(sim * 100)}%`)

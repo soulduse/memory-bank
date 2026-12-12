@@ -6,6 +6,7 @@ const args = process.argv.slice(2);
 let mode: 'vector' | 'text' | 'both' = 'both';
 let after: string | undefined;
 let before: string | undefined;
+const filters: Pick<SearchOptions, 'coding_agent' | 'model' | 'effort'> = {};
 let limit = 10;
 const queries: string[] = [];
 
@@ -26,6 +27,9 @@ MODES:
 OPTIONS:
   --after DATE   Only conversations after YYYY-MM-DD
   --before DATE  Only conversations before YYYY-MM-DD
+  --agent NAME   claude-code, codex, grok, gemini
+  --model ID     Exact model on the recorded response
+  --effort NAME  Recorded effort (e.g. medium)
   --limit N      Max results (default: 10)
   --help, -h     Show this help
 
@@ -54,6 +58,10 @@ EXAMPLES:
     after = args[++i];
   } else if (arg === '--before') {
     before = args[++i];
+  } else if (arg === '--agent' || arg === '--model' || arg === '--effort') {
+    const value = args[++i];
+    if (!value || value.startsWith('--')) throw new Error('Missing value for ' + arg);
+    filters[arg === '--agent' ? 'coding_agent' : arg === '--model' ? 'model' : 'effort'] = value;
   } else if (arg === '--limit') {
     limit = parseInt(args[++i]);
   } else {
@@ -70,7 +78,7 @@ if (queries.length === 0) {
 
 // Multi-concept search if multiple queries provided
 if (queries.length > 1) {
-  const options = { limit, after, before };
+  const options = { ...filters, limit, after, before };
 
   searchMultipleConcepts(queries, options)
     .then(async results => {
@@ -83,6 +91,7 @@ if (queries.length > 1) {
 } else {
   // Single query - use regular search
   const options: SearchOptions = {
+    ...filters,
     mode,
     limit,
     after,

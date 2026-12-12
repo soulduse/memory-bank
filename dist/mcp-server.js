@@ -51719,6 +51719,7 @@ function migrateSchema(db) {
     { name: "cwd", sql: "ALTER TABLE exchanges ADD COLUMN cwd TEXT" },
     { name: "git_branch", sql: "ALTER TABLE exchanges ADD COLUMN git_branch TEXT" },
     { name: "claude_version", sql: "ALTER TABLE exchanges ADD COLUMN claude_version TEXT" },
+    { name: "model", sql: "ALTER TABLE exchanges ADD COLUMN model TEXT" },
     { name: "thinking_level", sql: "ALTER TABLE exchanges ADD COLUMN thinking_level TEXT" },
     { name: "thinking_disabled", sql: "ALTER TABLE exchanges ADD COLUMN thinking_disabled BOOLEAN" },
     { name: "thinking_triggers", sql: "ALTER TABLE exchanges ADD COLUMN thinking_triggers TEXT" },
@@ -51766,6 +51767,7 @@ function initDatabase() {
       cwd TEXT,
       git_branch TEXT,
       claude_version TEXT,
+      model TEXT,
       thinking_level TEXT,
       thinking_disabled BOOLEAN,
       thinking_triggers TEXT,
@@ -52865,6 +52867,14 @@ async function searchConversations(query2, options = {}) {
       filterParts.push(`e.coding_agent = ?`);
       filterParams.push(coding_agent);
     }
+    if (options.model) {
+      filterParts.push("e.model = ?");
+      filterParams.push(options.model);
+    }
+    if (options.effort) {
+      filterParts.push("e.thinking_level = ?");
+      filterParams.push(options.effort);
+    }
     const timeClause = filterParts.length > 0 ? `AND ${filterParts.join(" AND ")}` : "";
     const timeParams = filterParams;
     if (mode === "vector" || mode === "both") {
@@ -52881,7 +52891,7 @@ async function searchConversations(query2, options = {}) {
             e.archive_path,
             e.line_start,
             e.line_end,
-            e.coding_agent,
+            e.coding_agent, e.model, e.thinking_level,
             vec.distance
           FROM vec_exchanges AS vec
           JOIN exchanges AS e ON vec.id = e.id
@@ -52920,7 +52930,7 @@ async function searchConversations(query2, options = {}) {
           e.archive_path,
           e.line_start,
           e.line_end,
-          e.coding_agent`;
+          e.coding_agent, e.model, e.thinking_level`;
       let textResults = [];
       const ftsTokens = query2.split(/[^\p{L}\p{N}]+/u).map((t) => t.trim()).filter(Boolean);
       const ftsExpr = ftsTokens.map((t) => `"${t}"`).join(" ");
@@ -53091,6 +53101,8 @@ async function searchConversations(query2, options = {}) {
       archivePath: row.archive_path,
       lineStart: row.line_start,
       lineEnd: row.line_end,
+      model: row.model ?? void 0,
+      thinkingLevel: row.thinking_level ?? void 0,
       codingAgent: row.coding_agent || "claude-code"
     };
     const summaryPath = row.archive_path.replace(".jsonl", "-summary.txt");
@@ -53166,7 +53178,7 @@ async function formatResults(results) {
     const date5 = new Date(result.exchange.timestamp).toISOString().split("T")[0];
     const simPct = result.similarity !== void 0 ? Math.round(result.similarity * 100) : null;
     const agent = result.exchange.codingAgent || "claude-code";
-    const agentTag = agent !== "claude-code" ? ` @${agent}` : "";
+    const agentTag = ` @${agent} \xB7 ${result.exchange.model ?? "unknown"} \xB7 ${result.exchange.thinkingLevel ?? "unknown"}`;
     output2 += `${index + 1}. [${result.exchange.project}, ${date5}${agentTag}]`;
     if (simPct !== null) {
       output2 += ` - ${simPct}% match`;
@@ -53294,7 +53306,7 @@ async function formatMultiConceptResults(results, concepts) {
     const result = results[index];
     const date5 = new Date(result.exchange.timestamp).toISOString().split("T")[0];
     const avgPct = Math.round(result.averageSimilarity * 100);
-    output2 += `${index + 1}. [${result.exchange.project}, ${date5}] - ${avgPct}% avg match
+    output2 += `${index + 1}. [${result.exchange.project}, ${date5} @${result.exchange.codingAgent ?? "claude-code"} \xB7 ${result.exchange.model ?? "unknown"} \xB7 ${result.exchange.thinkingLevel ?? "unknown"}] - ${avgPct}% avg match
 `;
     const scores = result.conceptSimilarities.map((sim, i) => `${concepts[i]}: ${Math.round(sim * 100)}%`).join(", ");
     output2 += `   Concepts: ${scores}
@@ -55736,7 +55748,9 @@ var SearchInputSchema = external_exports.object({
   limit: external_exports.number().int().min(1).max(50).default(10).describe("Maximum number of results to return (default: 10)"),
   after: external_exports.string().regex(/^\d{4}-\d{2}-\d{2}$/, "Date must be in YYYY-MM-DD format").optional().describe("Only return conversations after this date (YYYY-MM-DD format)"),
   before: external_exports.string().regex(/^\d{4}-\d{2}-\d{2}$/, "Date must be in YYYY-MM-DD format").optional().describe("Only return conversations before this date (YYYY-MM-DD format)"),
-  coding_agent: external_exports.string().optional().describe('Filter by coding agent (e.g., "claude-code", "codex", "opencode"). Omit to search all agents.'),
+  model: external_exports.string().optional(),
+  effort: external_exports.string().optional(),
+  coding_agent: external_exports.string().optional().describe('Filter by coding agent (e.g., "claude-code", "codex", "grok", "gemini", "opencode"). Omit to search all agents.'),
   response_format: ResponseFormatEnum.default("markdown").describe(
     'Output format: "markdown" for human-readable or "json" for machine-readable (default: "markdown")'
   )
@@ -55812,7 +55826,9 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
             limit: { type: "number", minimum: 1, maximum: 50, default: 10 },
             after: { type: "string", pattern: "^\\d{4}-\\d{2}-\\d{2}$" },
             before: { type: "string", pattern: "^\\d{4}-\\d{2}-\\d{2}$" },
-            coding_agent: { type: "string", description: 'Filter by coding agent (e.g., "claude-code", "codex", "opencode")' },
+            model: { type: "string", description: "Exact model ID for this response" },
+            effort: { type: "string", description: "Recorded reasoning effort, e.g. medium" },
+            coding_agent: { type: "string", description: 'Filter by coding agent (e.g., "claude-code", "codex", "grok", "gemini", "opencode")' },
             response_format: { type: "string", enum: ["markdown", "json"], default: "markdown" }
           },
           required: ["query"],
@@ -55860,7 +55876,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
               enum: ["decision", "preference", "pattern", "knowledge", "constraint"],
               description: "Filter by fact category"
             },
-            coding_agent: { type: "string", description: 'Filter by coding agent (e.g., "claude-code", "codex", "opencode")' },
+            coding_agent: { type: "string", description: 'Filter by coding agent (e.g., "claude-code", "codex", "grok", "gemini", "opencode")' },
             tags: {
               type: "array",
               items: { type: "string" },
@@ -56058,7 +56074,9 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
           limit: params.limit,
           after: params.after,
           before: params.before,
-          coding_agent: params.coding_agent
+          coding_agent: params.coding_agent,
+          model: params.model,
+          effort: params.effort
         };
         const results = await searchMultipleConcepts(params.query, options);
         if (params.response_format === "json") {
@@ -56080,7 +56098,9 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
           limit: params.limit,
           after: params.after,
           before: params.before,
-          coding_agent: params.coding_agent
+          coding_agent: params.coding_agent,
+          model: params.model,
+          effort: params.effort
         };
         const results = await searchConversations(params.query, options);
         if (params.response_format === "json") {

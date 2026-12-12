@@ -29,6 +29,7 @@ export interface ConversationExchange {
   claudeVersion?: string;
 
   // Thinking metadata
+  model?: string;
   thinkingLevel?: string;
   thinkingDisabled?: boolean;
   thinkingTriggers?: string; // JSON array

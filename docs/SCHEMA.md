@@ -101,3 +101,37 @@ Schema changes are applied via migrations in `src/db.ts`:
 3. Populate with data from re-indexing if needed
 
 Migrations are idempotent - safe to run multiple times.
+
+## Response provenance
+
+An exchange stores `coding_agent` (claude-code, codex, grok, gemini), `model`
+(the recorded model ID), and `thinking_level` (the reported reasoning effort).
+The last identified assistant model in the exchange wins. Missing fields remain
+NULL. The display value `unknown` is not a model ID. A session can contain
+multiple models. Search JSON returns `codingAgent`, `model`, and `thinkingLevel`.
+MCP search filters are `coding_agent`, `model`, and `effort`. All are optional
+and match exact values.
+
+```sh
+node dist/search-cli.js --text --agent codex --model gpt-6.3-astra --effort medium '피드백'
+```
+
+Claude Code uses the ordinary plugin sync. After building with Node 24,
+`node scripts/sync-turns.mjs` imports visible messages from local Codex and
+TeamAI rollouts, Grok chat histories, Gemini CLI JSON sessions and Antigravity
+CLI SQLite sessions with a file workspace. Antigravity uses a version-dependent
+protobuf layout. Unknown layouts must not fall back to extracting arbitrary
+strings. No model or effort is inferred from current CLI defaults.
+
+The importer stores normalized transcripts in the local conversation archive
+and checkpoints file size and modification time in `turn_imports(file, stamp)`.
+Schedule one instance per account. Set `MEMORY_BANK_SLICE_MS` to bound a pass
+between files. `MEMORY_BANK_SOURCE_HOME` overrides the home scanned by the
+importer. Set `MEMORY_BANK_CONFIG_DIR` separately to isolate the destination.
+An existing exclusion list and do-not-index markers are respected. Treat the
+archive and index as private conversation data.
+
+`node scripts/backfill-turns.mjs` fills missing models from existing archives
+or the Codex source map when the response line and timestamp agree. It does
+not re-embed or change the conversation text. Old Codex archives without a
+matching original rollout may lack the model ID.

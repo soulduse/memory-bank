@@ -98,6 +98,7 @@ export function migrateSchema(db) {
         { name: 'cwd', sql: 'ALTER TABLE exchanges ADD COLUMN cwd TEXT' },
         { name: 'git_branch', sql: 'ALTER TABLE exchanges ADD COLUMN git_branch TEXT' },
         { name: 'claude_version', sql: 'ALTER TABLE exchanges ADD COLUMN claude_version TEXT' },
+        { name: 'model', sql: 'ALTER TABLE exchanges ADD COLUMN model TEXT' },
         { name: 'thinking_level', sql: 'ALTER TABLE exchanges ADD COLUMN thinking_level TEXT' },
         { name: 'thinking_disabled', sql: 'ALTER TABLE exchanges ADD COLUMN thinking_disabled BOOLEAN' },
         { name: 'thinking_triggers', sql: 'ALTER TABLE exchanges ADD COLUMN thinking_triggers TEXT' },
@@ -178,6 +179,7 @@ export function initDatabase() {
       cwd TEXT,
       git_branch TEXT,
       claude_version TEXT,
+      model TEXT,
       thinking_level TEXT,
       thinking_disabled BOOLEAN,
       thinking_triggers TEXT,
@@ -565,17 +567,16 @@ export function insertExchange(db, exchange, embedding, _toolNames) {
     //     serializes against the swap, so we can never quantize for a schema
     //     that changed between the read and the write.
     const insertAll = db.transaction(() => {
+        // The embedding parameter was just generated with the current model, so
+        // stamp the current version — search filters on it and the re-embed
+        // worker must not redo freshly indexed rows.
         db.prepare(`
       INSERT OR REPLACE INTO exchanges
       (id, project, timestamp, user_message, assistant_message, archive_path, line_start, line_end, last_indexed,
        parent_uuid, is_sidechain, session_id, cwd, git_branch, claude_version,
-       thinking_level, thinking_disabled, thinking_triggers, coding_agent, embedding_version)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    `).run(exchange.id, exchange.project, exchange.timestamp, exchange.userMessage, exchange.assistantMessage, exchange.archivePath, exchange.lineStart, exchange.lineEnd, now, exchange.parentUuid || null, exchange.isSidechain ? 1 : 0, exchange.sessionId || null, exchange.cwd || null, exchange.gitBranch || null, exchange.claudeVersion || null, exchange.thinkingLevel || null, exchange.thinkingDisabled ? 1 : 0, exchange.thinkingTriggers || null, exchange.codingAgent || 'claude-code', 
-        // The embedding parameter was just generated with the current model, so
-        // stamp the current version — search filters on it and the re-embed
-        // worker must not redo freshly indexed rows.
-        EMBEDDING_VERSION);
+       model, thinking_level, thinking_disabled, thinking_triggers, coding_agent, embedding_version)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(exchange.id, exchange.project, exchange.timestamp, exchange.userMessage, exchange.assistantMessage, exchange.archivePath, exchange.lineStart, exchange.lineEnd, now, exchange.parentUuid || null, exchange.isSidechain ? 1 : 0, exchange.sessionId || null, exchange.cwd || null, exchange.gitBranch || null, exchange.claudeVersion || null, exchange.model || null, exchange.thinkingLevel || null, exchange.thinkingDisabled ? 1 : 0, exchange.thinkingTriggers || null, exchange.codingAgent || 'claude-code', EMBEDDING_VERSION);
         // Vector upsert: DELETE+INSERT since virtual tables don't support REPLACE.
         const vecQuant = getVecQuant(db, 'vec_exchanges');
         db.prepare('DELETE FROM vec_exchanges WHERE id = ?').run(exchange.id);
