@@ -1,395 +1,245 @@
-import { randomUUID } from 'crypto';
-import { getVecQuant, embeddingToVecBlob, vecParamSql, normalizeVecDistance } from './db.js';
+import { randomUUID } from 'node:crypto';
+import { orderFacts } from './fact-chronology.js';
+import { rowToFact } from './fact-db.js';
 import { ontologyNameRejectReason } from './fact-validity.js';
-import { scopeMatcher } from './project-family.js';
 import { canonicalizeProject } from './project-canon.js';
-// === Domain CRUD ===
-export function createDomain(db, name, description) {
-    const rejectReason = ontologyNameRejectReason(name);
-    if (rejectReason)
-        throw new Error(`createDomain refused (${rejectReason}): ${String(name).slice(0, 60)}`);
-    const id = randomUUID();
-    const now = new Date().toISOString();
-    db.prepare(`INSERT INTO ontology_domains (id, name, description, created_at) VALUES (?, ?, ?, ?)`).run(id, name, description ?? null, now);
-    return { id, name, description: description ?? null, created_at: now };
+import { scopeMatcher } from './project-family.js';
+import { oneLine } from './text.js';
+import { whileUnchanged } from './unchanged.js';
+import { nearest, putVector } from './vectors.js';
+const prepared = new WeakMap();
+/** A statement that is run for one row after another: preparing it each time would take longer than running it. */
+function prepareOnce(db, sql) {
+    const known = prepared.get(db) ?? new Map();
+    prepared.set(db, known);
+    const statement = known.get(sql) ?? db.prepare(sql);
+    known.set(sql, statement);
+    return statement;
 }
-export function listDomains(db) {
-    return db.prepare(`SELECT * FROM ontology_domains ORDER BY name`).all();
-}
-export function getDomain(db, id) {
-    return (db.prepare(`SELECT * FROM ontology_domains WHERE id = ?`).get(id) ?? null);
-}
-export function getDomainByName(db, name) {
-    return (db
-        .prepare(`SELECT * FROM ontology_domains WHERE name = ? COLLATE NOCASE`)
-        .get(name) ?? null);
-}
-// === Category CRUD ===
-export function createCategory(db, domainId, name, description) {
-    const rejectReason = ontologyNameRejectReason(name);
-    if (rejectReason)
-        throw new Error(`createCategory refused (${rejectReason}): ${String(name).slice(0, 60)}`);
-    const id = randomUUID();
-    const now = new Date().toISOString();
-    db.prepare(`INSERT INTO ontology_categories (id, domain_id, name, description, created_at) VALUES (?, ?, ?, ?, ?)`).run(id, domainId, name, description ?? null, now);
-    return { id, domain_id: domainId, name, description: description ?? null, created_at: now };
-}
-export function listCategories(db, domainId) {
-    if (domainId) {
-        return db
-            .prepare(`SELECT * FROM ontology_categories WHERE domain_id = ? ORDER BY name`)
-            .all(domainId);
-    }
-    return db.prepare(`SELECT * FROM ontology_categories ORDER BY name`).all();
-}
-export function getCategoryByName(db, name, domainId) {
-    if (domainId) {
-        return (db
-            .prepare(`SELECT * FROM ontology_categories WHERE name = ? COLLATE NOCASE AND domain_id = ?`)
-            .get(name, domainId) ?? null);
-    }
-    return (db
-        .prepare(`SELECT * FROM ontology_categories WHERE name = ? COLLATE NOCASE`)
-        .get(name) ?? null);
-}
-// === Category embeddings (candidate retrieval for the classifier) ===
+// ── Names ───────────────────────────────────────────────────────────────────
 /**
- * Store/replace a category's embedding in vec_categories (atomic DELETE+INSERT,
- * since vec0 virtual tables don't support REPLACE). The embedding is generated
- * by the caller from "name: description" in 'passage' mode.
+ * Two spellings of one name have the same key: case, width, spacing and punctuation do not count and "&" is "and".
+ * The signs that make another name stay: "C", "C++" and "C#" are three.
  */
-export function upsertCategoryEmbedding(db, categoryId, embedding) {
-    // dtype/scale read inside the write transaction (see fact-db upsertFactVector).
-    db.transaction(() => {
-        const q = getVecQuant(db, 'vec_categories');
-        db.prepare('DELETE FROM vec_categories WHERE id = ?').run(categoryId);
-        db.prepare(`INSERT INTO vec_categories (id, embedding) VALUES (?, ${vecParamSql(q)})`)
-            .run(categoryId, embeddingToVecBlob(embedding, q));
+export function ontologyNameKey(name) {
+    const folded = name.normalize('NFKC').toLowerCase();
+    const key = folded
+        .replace(/&/g, ' and ')
+        .replace(/(?<=\p{L})#/gu, 'sharp')
+        .replace(/(?<=[\p{L}+])\+(?![\p{L}\p{N}])/gu, 'plus')
+        .replace(/[^\p{L}\p{N}]+/gu, '');
+    // Names without a letter or digit are not all the same one.
+    return key || oneLine(folded);
+}
+/** Folds the plural, "and" and the order of the words too. Too loose to look names up by, but for a name the model says it was shown. */
+export function looseOntologyNameKey(name) {
+    const singular = (word) => {
+        if (word.length > 4 && word.endsWith('ies'))
+            return `${word.slice(0, -3)}y`;
+        return word.length > 3 && /[^s]s$/.test(word) ? word.slice(0, -1) : word;
+    };
+    const words = name.normalize('NFKC').toLowerCase().split(/[^\p{L}\p{N}]+/u);
+    return words.filter((word) => word !== '' && word !== 'and').map(singular).sort().join(' ');
+}
+/**
+ * The rows of a table by the key of their name, the oldest first: taking the first, a name means the same row for as
+ * long as that exists. The names are read: the stored name_key is written by other programs too, by rules of their own.
+ */
+function rowsByName(db, table) {
+    const rows = new Map();
+    for (const row of db.prepare(`SELECT * FROM ${table} ORDER BY created_at, id`).all()) {
+        const key = ontologyNameKey(row.name);
+        rows.set(key, [...(rows.get(key) ?? []), row]);
+    }
+    return rows;
+}
+export const namesInUse = (db) => ({ domains: rowsByName(db, 'ontology_domains'), categories: rowsByName(db, 'ontology_categories') });
+function refuseUnusable(what, name) {
+    const reason = ontologyNameRejectReason(name);
+    if (reason)
+        throw new Error(`${what} refused (${reason}): ${String(name).slice(0, 60)}`);
+}
+/** The domain of this name, made if there is none. Processes that do so at the same moment get the same one. */
+export function createDomain(db, name, description = null) {
+    refuseUnusable('createDomain', name);
+    return db.transaction(() => {
+        const existing = rowsByName(db, 'ontology_domains').get(ontologyNameKey(name))?.[0];
+        if (existing)
+            return existing;
+        const domain = { id: randomUUID(), name, description, created_at: new Date().toISOString() };
+        db.prepare('INSERT INTO ontology_domains (id, name, description, created_at) VALUES (:id, :name, :description, :created_at)').run(domain);
+        return domain;
     }).immediate();
 }
-export function deleteCategoryEmbedding(db, categoryId) {
-    try {
-        db.prepare('DELETE FROM vec_categories WHERE id = ?').run(categoryId);
-    }
-    catch { /* table may not exist on very old DBs */ }
+/** The category of this name in the domain, made if there is none. */
+export function createCategory(db, domainId, name, description = null) {
+    refuseUnusable('createCategory', name);
+    return db.transaction(() => {
+        const same = rowsByName(db, 'ontology_categories').get(ontologyNameKey(name));
+        const existing = same?.find((category) => category.domain_id === domainId);
+        if (existing)
+            return existing;
+        const category = { id: randomUUID(), domain_id: domainId, name, description, created_at: new Date().toISOString() };
+        db.prepare(`
+      -- versions up to 1.10.0 look names up by the key
+      INSERT INTO ontology_categories (id, domain_id, name, description, created_at, name_key)
+      VALUES (:id, :domain_id, :name, :description, :created_at, :name_key)`).run({ ...category, name_key: ontologyNameKey(name) });
+        return category;
+    }).immediate();
 }
-/**
- * Return the top-K most similar existing categories to a fact embedding, so the
- * classifier can present a short candidate list to the LLM instead of all
- * categories. Each result includes the owning domain name for a compact prompt.
- * Returns [] if the index is empty (caller falls back to the full list).
- */
+export const listDomains = (db) => db.prepare('SELECT * FROM ontology_domains ORDER BY name').all();
+// ── Categories of facts ─────────────────────────────────────────────────────
+/** `embedding` is the one of "name: description". */
+export function upsertCategoryEmbedding(db, categoryId, embedding) {
+    db.transaction(() => putVector(db, 'vec_categories', categoryId, embedding)).immediate();
+}
+/** Where facts stand in the ontology, by their ids. One that is not classified stands nowhere. */
+export function placesOf(db, facts) {
+    const read = prepareOnce(db, `
+    SELECT d.name AS domain, c.name AS category FROM ontology_categories c JOIN ontology_domains d ON d.id = c.domain_id WHERE c.id = ?`);
+    return new Map(facts.flatMap(({ id, ontology_category_id: category }) => {
+        const place = read.get(category ?? null);
+        return place ? [[id, place]] : [];
+    }));
+}
 export function searchSimilarCategories(db, embedding, k = 20) {
-    const knn = () => {
-        const q = getVecQuant(db, 'vec_categories');
-        const rows = db.prepare(`
-      SELECT id, distance FROM vec_categories
-      WHERE embedding MATCH ${vecParamSql(q)} ORDER BY distance LIMIT ?
-    `).all(embeddingToVecBlob(embedding, q), k);
-        // ×scale int8 distances → float32-equivalent scale for callers.
-        for (const h of rows)
-            h.distance = normalizeVecDistance(h.distance, q);
-        return rows;
-    };
-    let hits;
-    try {
-        hits = knn();
-    }
-    catch (e) {
-        // Only an absent table (very old DBs) reads as "no candidates". A swap
-        // (compaction, int8 migration) can change dtype/scale between the read and
-        // the MATCH, so one retry; anything else — bad scale record, wrong schema —
-        // throws with its cause. The classifier turns a lookup that stays broken
-        // into IndexRepairError (ontology-classifier.ts categoryHits).
-        if (/no such table/i.test(e instanceof Error ? e.message : String(e)))
+    const read = db.prepare(`
+    SELECT c.id, c.domain_id, c.name, c.description, c.created_at, d.name AS domain_name,
+           (SELECT COUNT(*) FROM facts WHERE ontology_category_id = c.id AND is_active = 1) AS facts
+    FROM ontology_categories c LEFT JOIN ontology_domains d ON d.id = c.domain_id WHERE c.id = ?`);
+    return nearest(db, 'vec_categories', embedding, k).flatMap(({ id, distance }) => {
+        const row = read.get(id);
+        if (!row)
             return [];
-        hits = knn();
-    }
-    const results = [];
-    const catStmt = db.prepare('SELECT * FROM ontology_categories WHERE id = ?');
-    const domStmt = db.prepare('SELECT name FROM ontology_domains WHERE id = ?');
-    for (const h of hits) {
-        const category = catStmt.get(h.id);
-        if (!category)
-            continue; // stale vector row (category was merged/deleted)
-        const dom = domStmt.get(category.domain_id);
-        results.push({ category, domainName: dom?.name ?? '?', distance: h.distance });
-    }
-    return results;
-}
-// === Fact Classification ===
-export function classifyFact(db, factId, categoryId) {
-    db.prepare(`UPDATE facts SET ontology_category_id = ?, updated_at = ? WHERE id = ?`).run(categoryId, new Date().toISOString(), factId);
-}
-export function getFactsByCategory(db, categoryId) {
-    return db
-        .prepare(`SELECT * FROM facts WHERE ontology_category_id = ? AND is_active = 1 ORDER BY consolidated_count DESC`)
-        .all(categoryId)
-        .map(rowToFact);
-}
-export function getFactsByDomain(db, domainId) {
-    return db
-        .prepare(`SELECT f.* FROM facts f
-       JOIN ontology_categories c ON f.ontology_category_id = c.id
-       WHERE c.domain_id = ? AND f.is_active = 1
-       ORDER BY f.consolidated_count DESC`)
-        .all(domainId)
-        .map(rowToFact);
-}
-// === Relation CRUD ===
-export function createRelation(db, sourceFactId, relationType, targetFactId, reasoning) {
-    // Idempotent on the TRIPLE (source, type, target) — matching the UNIQUE
-    // index. Retries (classification re-runs under a held-back
-    // IndexRepairError, backfill re-selection) must not stack duplicate rows
-    // of the SAME type; distinct relation TYPES between the same facts remain
-    // valid, user-visible graph data (a SUPPORTS b + a CONTRADICTS b) and are
-    // deliberately NOT collapsed — an LLM type-flap across retries therefore
-    // adds at most one row per type (bounded by the 4-type enum).
-    const existing = db
-        .prepare(`SELECT * FROM ontology_relations
-       WHERE source_fact_id = ? AND relation_type = ? AND target_fact_id = ?`)
-        .get(sourceFactId, relationType, targetFactId);
-    if (existing)
-        return existing;
-    const id = randomUUID();
-    const now = new Date().toISOString();
-    try {
-        db.prepare(`INSERT INTO ontology_relations (id, source_fact_id, relation_type, target_fact_id, reasoning, created_at)
-       VALUES (?, ?, ?, ?, ?, ?)`).run(id, sourceFactId, relationType, targetFactId, reasoning ?? null, now);
-    }
-    catch (error) {
-        // Recover ONLY from the expected unique-constraint race (another process
-        // inserted the same triple between our check and insert) — any other
-        // failure (schema, CHECK violation, corruption) must surface, not be
-        // laundered into a fake winner lookup.
-        const code = error.code ?? '';
-        if (!code.startsWith('SQLITE_CONSTRAINT'))
-            throw error;
-        const winner = db
-            .prepare(`SELECT * FROM ontology_relations
-         WHERE source_fact_id = ? AND relation_type = ? AND target_fact_id = ?`)
-            .get(sourceFactId, relationType, targetFactId);
-        if (winner)
-            return winner;
-        throw error;
-    }
-    return {
-        id,
-        source_fact_id: sourceFactId,
-        relation_type: relationType,
-        target_fact_id: targetFactId,
-        reasoning: reasoning ?? null,
-        created_at: now,
-    };
+        const { domain_name, facts, ...category } = row;
+        return [{ category, domainName: domain_name ?? '?', distance, facts }];
+    });
 }
 /**
- * Get related facts with relevance decay.
- *
- * Each hop reduces relevance by the decay factor:
- * - hop 0 (direct): relevance = 1.0
- * - hop 1: relevance = decay (default 0.6)
- * - hop 2: relevance = decay^2 (default 0.36)
- *
- * Results are sorted by relevance descending.
- * Facts below minRelevance are pruned.
+ * False, and nothing changed, when the category is gone, or when the fact no longer has the sentence that was `judged`.
+ * A new place is no change of the fact: `updated_at` stays, or an old fact would count as a recent one.
  */
+export const classifyFact = (db, factId, categoryId, judged = null) => db.prepare(`
+  UPDATE facts SET ontology_category_id = :categoryId
+  WHERE id = :factId AND fact = COALESCE(:judged, fact) AND EXISTS (SELECT 1 FROM ontology_categories WHERE id = :categoryId)`)
+    .run({ factId, categoryId, judged }).changes > 0;
+// ── Relations between facts ─────────────────────────────────────────────────
+/** The relation cannot be true. */
+export class RelationRefusedError extends Error {
+    reason;
+    constructor(reason, detail) {
+        super(`createRelation refused (${reason}): ${detail}`);
+        this.reason = reason;
+        this.name = 'RelationRefusedError';
+    }
+}
+/** Whether a fact supersedes another one, directly or through others. */
+export const supersedes = (db, later, earlier) => db.prepare(`
+  WITH RECURSIVE below (id) AS (
+    VALUES (?)
+    UNION SELECT r.target_fact_id FROM below JOIN ontology_relations r ON r.source_fact_id = below.id AND r.relation_type = 'SUPERSEDES'
+  )
+  SELECT 1 FROM below WHERE id = ?`).get(later, earlier) !== undefined;
 /**
- * @param scopeProject - If provided, only return facts from this project or global scope.
- *                       Prevents cross-project noise in graph traversal.
- *                       Pass null/undefined to allow cross-project traversal (e.g., explore_graph).
+ * The relation of this type between the two, made if there is none; two facts may have relations of several types.
+ * A fact never supersedes what supersedes it: a reader could not tell what holds now.
  */
-export function getRelatedFacts(db, factId, hops = 1, decay = 0.6, minRelevance = 0.2, scopeProject, opts = {}) {
-    // The same canonical project the KNN scope filter uses (searchSimilarFacts): a slug-form project
-    // resolves to its path, so both paths of one injection see the same scope.
-    const inScope = scopeMatcher(scopeProject ? canonicalizeProject(db, scopeProject) : null, opts.scopeFamily === true);
-    const visited = new Set([factId]);
+export function createRelation(db, sourceFactId, type, targetFactId, reasoning = null) {
+    if (sourceFactId === targetFactId)
+        throw new RelationRefusedError('self-relation', `${type} ${sourceFactId}`);
+    return db.transaction(() => {
+        if (type === 'SUPERSEDES' && supersedes(db, targetFactId, sourceFactId)) {
+            throw new RelationRefusedError('supersedes-cycle', `${targetFactId} already SUPERSEDES ${sourceFactId}`);
+        }
+        db.prepare(`
+      INSERT INTO ontology_relations (id, source_fact_id, relation_type, target_fact_id, reasoning, created_at) VALUES (?, ?, ?, ?, ?, ?)
+      ON CONFLICT (source_fact_id, relation_type, target_fact_id) DO NOTHING`)
+            .run(randomUUID(), sourceFactId, type, targetFactId, reasoning, new Date().toISOString());
+        return db.prepare('SELECT * FROM ontology_relations WHERE source_fact_id = ? AND relation_type = ? AND target_fact_id = ?')
+            .get(sourceFactId, type, targetFactId);
+    }).immediate();
+}
+/**
+ * Give the relations of a fact that is merged away to the one that stays, which has its final content and times by
+ * now. Those times decide what supersedes what, so a SUPERSEDES that no longer agrees with them is dropped.
+ */
+export function moveRelations(db, from, to) {
+    for (const [end, other] of [['source', 'target'], ['target', 'source']]) {
+        db.prepare(`UPDATE OR IGNORE ontology_relations SET ${end}_fact_id = ? WHERE ${end}_fact_id = ? AND ${other}_fact_id <> ?`).run(to, from, to);
+    }
+    db.prepare('DELETE FROM ontology_relations WHERE ? IN (source_fact_id, target_fact_id)').run(from);
+    const factAt = (id) => rowToFact(db.prepare('SELECT * FROM facts WHERE id = ?').get(id));
+    const touching = db.prepare(`
+    SELECT r.* FROM ontology_relations r JOIN facts later ON later.id = r.source_fact_id JOIN facts earlier ON earlier.id = r.target_fact_id
+    WHERE r.relation_type = 'SUPERSEDES' AND ? IN (r.source_fact_id, r.target_fact_id)`).all(to);
+    for (const { id, source_fact_id: later, target_fact_id: earlier } of touching) {
+        const order = orderFacts(db, factAt(later), factAt(earlier));
+        if (order.uncertain || order.newer.id !== later || supersedes(db, earlier, later)) {
+            db.prepare('DELETE FROM ontology_relations WHERE id = ?').run(id);
+        }
+    }
+}
+const DECAY = 0.6; // configurable-ok: the established weights
+const IN_CONFLICT = 0.7; // configurable-ok
+/**
+ * The active facts within `hops` relations of a fact, the most relevant first: relevance falls with every hop, and
+ * conflicts weigh less than support. Of several relations between two facts the one that most changes what a reader
+ * may believe is shown, whichever of the two it starts from.
+ */
+export function getRelatedFacts(db, factId, { hops = 1, project = null, scopeFamily = true, visibleFact = () => true, visibleRelation = () => true } = {}) {
+    const inScope = scopeMatcher(project ? canonicalizeProject(db, project) : null, scopeFamily);
+    const neighbours = prepareOnce(db, `
+    SELECT r.*, f.*, r.id AS relation_id, r.created_at AS related_at
+    FROM (SELECT *, target_fact_id AS neighbour FROM ontology_relations WHERE source_fact_id = :id
+          UNION ALL SELECT *, source_fact_id FROM ontology_relations WHERE target_fact_id = :id) r
+    JOIN facts f ON f.id = r.neighbour
+    WHERE +f.is_active = 1
+    ORDER BY CASE r.relation_type WHEN 'CONTRADICTS' THEN 0 WHEN 'SUPERSEDES' THEN 1 WHEN 'SUPPORTS' THEN 2 ELSE 3 END, r.created_at, r.id`);
+    const seen = new Set([factId]);
     const results = [];
     let frontier = [factId];
-    for (let hop = 0; hop < hops; hop++) {
-        const hopRelevance = Math.pow(decay, hop);
-        if (hopRelevance < minRelevance)
-            break; // Prune entire hop if too weak
-        const nextFrontier = [];
-        for (const currentId of frontier) {
-            // Outgoing relations (source → target).
-            // Multiple relation TYPES may connect the same pair; the visited-set is
-            // keyed by fact id, so exactly ONE edge per neighbour is surfaced. The
-            // ORDER BY makes that choice DETERMINISTIC and belief-safety-first:
-            // CONTRADICTS/SUPERSEDES must never be silently hidden behind an
-            // affirmative SUPPORTS/INFLUENCES row that happened to come first.
-            const outgoing = db
-                .prepare(`SELECT r.*, f.*,
-                  r.id as rel_id, r.created_at as rel_created_at
-           FROM ontology_relations r
-           JOIN facts f ON r.target_fact_id = f.id
-           WHERE r.source_fact_id = ? AND f.is_active = 1
-           ORDER BY CASE r.relation_type
-             WHEN 'CONTRADICTS' THEN 0 WHEN 'SUPERSEDES' THEN 1
-             WHEN 'SUPPORTS' THEN 2 ELSE 3 END, r.created_at`)
-                .all(currentId);
-            // Group candidate edges per neighbour (rows arrive in belief-safety
-            // order): the surfaced edge is the FIRST one whose relevance clears
-            // minRelevance — a safety edge that fails the floor must not consume
-            // the neighbour's single slot and hide a qualifying affirmative edge.
-            const outByNeighbour = new Map();
-            for (const row of outgoing) {
-                const targetId = row['target_fact_id'];
-                if (visited.has(targetId))
-                    continue;
-                const rows = outByNeighbour.get(targetId);
-                if (rows)
-                    rows.push(row);
-                else
-                    outByNeighbour.set(targetId, [row]);
-            }
-            for (const [targetId, rows] of outByNeighbour) {
-                const fact = rowToFact(rows[0]);
-                // Scope filter: skip facts from other projects (unless scopeProject is null)
-                if (fact.scope_type === 'project' && !inScope(fact.scope_project))
-                    continue;
-                if (opts.visibleFact && !opts.visibleFact(fact.id))
-                    continue;
-                // Select the surfaced edge FIRST: a neighbour with no qualifying
-                // edge is PRUNED — it must not enter the frontier, or traversal
-                // would leak paths through edges the relevance floor rejected
-                // ("Facts below minRelevance are pruned" is a path contract, not
-                // just a display filter).
-                let chosen = null;
-                for (const row of rows) {
-                    const relation = rowToRelation(row);
-                    if (opts.visibleRelation && !opts.visibleRelation(relation))
-                        continue;
-                    // Relation type weight: SUPPORTS/INFLUENCES stronger than CONTRADICTS/SUPERSEDES
-                    const typeWeight = (relation.relation_type === 'SUPPORTS' || relation.relation_type === 'INFLUENCES') ? 1.0 : 0.7;
-                    const relevance = hopRelevance * typeWeight;
-                    if (relevance >= minRelevance) {
-                        chosen = { relation, relevance };
-                        break;
-                    }
-                }
-                if (!chosen)
-                    continue;
-                visited.add(targetId);
-                nextFrontier.push(targetId);
-                results.push({ fact, relation: chosen.relation, relevance: chosen.relevance, hop: hop + 1 });
-            }
-            // Incoming relations (target ← source)
-            const incoming = db
-                .prepare(`SELECT r.*, f.*,
-                  r.id as rel_id, r.created_at as rel_created_at
-           FROM ontology_relations r
-           JOIN facts f ON r.source_fact_id = f.id
-           WHERE r.target_fact_id = ? AND f.is_active = 1
-           ORDER BY CASE r.relation_type
-             WHEN 'CONTRADICTS' THEN 0 WHEN 'SUPERSEDES' THEN 1
-             WHEN 'SUPPORTS' THEN 2 ELSE 3 END, r.created_at`)
-                .all(currentId);
-            // Same per-neighbour grouping as the outgoing side (see comment above).
-            const inByNeighbour = new Map();
-            for (const row of incoming) {
-                const sourceId = row['source_fact_id'];
-                if (visited.has(sourceId))
-                    continue;
-                const rows = inByNeighbour.get(sourceId);
-                if (rows)
-                    rows.push(row);
-                else
-                    inByNeighbour.set(sourceId, [row]);
-            }
-            for (const [sourceId, rows] of inByNeighbour) {
-                const fact = rowToFact(rows[0]);
-                // Scope filter: skip facts from other projects
-                if (fact.scope_type === 'project' && !inScope(fact.scope_project))
-                    continue;
-                if (opts.visibleFact && !opts.visibleFact(fact.id))
-                    continue;
-                // Same pruning contract as the outgoing side: no qualifying edge →
-                // no frontier entry, no path leak.
-                let chosen = null;
-                for (const row of rows) {
-                    const relation = rowToRelation(row);
-                    if (opts.visibleRelation && !opts.visibleRelation(relation))
-                        continue;
-                    const typeWeight = (relation.relation_type === 'SUPPORTS' || relation.relation_type === 'INFLUENCES') ? 1.0 : 0.7;
-                    const relevance = hopRelevance * typeWeight;
-                    if (relevance >= minRelevance) {
-                        chosen = { relation, relevance };
-                        break;
-                    }
-                }
-                if (!chosen)
-                    continue;
-                visited.add(sourceId);
-                nextFrontier.push(sourceId);
-                results.push({ fact, relation: chosen.relation, relevance: chosen.relevance, hop: hop + 1 });
-            }
+    for (let hop = 1; hop <= hops && frontier.length > 0; hop++) {
+        const next = [];
+        for (const row of frontier.flatMap((id) => neighbours.all({ id }))) {
+            const fact = rowToFact(row);
+            if (seen.has(fact.id) || !visibleFact(fact.id) || (fact.scope_type === 'project' && !inScope(fact.scope_project)))
+                continue;
+            const relation = {
+                id: row.relation_id, source_fact_id: row.source_fact_id, relation_type: row.relation_type,
+                target_fact_id: row.target_fact_id, reasoning: row.reasoning, created_at: row.related_at,
+            };
+            if (!visibleRelation(relation))
+                continue;
+            const relevance = DECAY ** (hop - 1) * (relation.relation_type === 'SUPPORTS' || relation.relation_type === 'INFLUENCES' ? 1 : IN_CONFLICT);
+            seen.add(fact.id);
+            next.push(fact.id);
+            results.push({ fact, relation, relevance, hop });
         }
-        frontier = nextFrontier;
-        if (frontier.length === 0)
-            break;
+        frontier = next;
     }
-    // Sort by relevance descending
-    results.sort((a, b) => b.relevance - a.relevance);
-    return results;
+    return results.sort((a, b) => b.relevance - a.relevance);
 }
-export function getRelationsForFact(db, factId) {
-    return db
-        .prepare(`SELECT * FROM ontology_relations
-       WHERE source_fact_id = ? OR target_fact_id = ?
-       ORDER BY created_at DESC`)
-        .all(factId, factId);
-}
-// === Ontology Tree ===
-export function getOntologyTree(db) {
-    const domains = listDomains(db);
-    const tree = [];
-    for (const domain of domains) {
-        const categories = listCategories(db, domain.id);
-        const domainEntry = {
-            domain,
-            categories: [],
-        };
+/**
+ * Every domain with its categories, the one with most facts first, then by name in the order of `locale`, then by id.
+ * To count them all is to read an index from end to end, so what is found is kept until the database changes.
+ */
+export function ontologyTree(db, locale) {
+    const byName = (a, b) => a.name.localeCompare(b.name, locale) || (a.id < b.id ? -1 : 1);
+    return whileUnchanged(db, `ontology tree ${locale}`, db.transaction(() => {
+        const counted = db.prepare('SELECT ontology_category_id, COUNT(*) FROM facts WHERE +is_active = 1 GROUP BY 1').raw().all();
+        const facts = new Map(counted);
+        const domains = new Map(db.prepare('SELECT id, name, description FROM ontology_domains').all()
+            .map((domain) => [domain.id, { ...domain, categories: [] }]));
+        const categories = db.prepare('SELECT id, domain_id, name, description, 0 AS facts FROM ontology_categories').all();
         for (const category of categories) {
-            const facts = getFactsByCategory(db, category.id);
-            domainEntry.categories.push({ category, facts });
+            category.facts = facts.get(category.id) ?? 0;
+            domains.get(category.domain_id)?.categories.push(category);
         }
-        tree.push(domainEntry);
-    }
-    return tree;
+        for (const domain of domains.values())
+            domain.categories.sort((a, b) => b.facts - a.facts || byName(a, b));
+        return [...domains.values()].sort(byName);
+    }));
 }
-// === Row Mappers ===
-function rowToFact(row) {
-    const embeddingRaw = row['embedding'];
-    let embedding = null;
-    if (embeddingRaw instanceof Buffer) {
-        embedding = new Float32Array(embeddingRaw.buffer, embeddingRaw.byteOffset, embeddingRaw.byteLength / 4);
-    }
-    else if (embeddingRaw instanceof Uint8Array) {
-        embedding = new Float32Array(embeddingRaw.buffer, embeddingRaw.byteOffset, embeddingRaw.byteLength / 4);
-    }
-    return {
-        id: row['id'],
-        fact: row['fact'],
-        category: row['category'],
-        scope_type: row['scope_type'],
-        scope_project: row['scope_project'] ?? null,
-        source_exchange_ids: row['source_exchange_ids']
-            ? JSON.parse(row['source_exchange_ids'])
-            : [],
-        embedding,
-        created_at: row['created_at'],
-        updated_at: row['updated_at'],
-        consolidated_count: row['consolidated_count'],
-        is_active: Boolean(row['is_active']),
-    };
-}
-function rowToRelation(row) {
-    return {
-        id: (row['rel_id'] ?? row['id']),
-        source_fact_id: row['source_fact_id'],
-        relation_type: row['relation_type'],
-        target_fact_id: row['target_fact_id'],
-        reasoning: row['reasoning'] ?? null,
-        created_at: (row['rel_created_at'] ?? row['created_at']),
-    };
-}
+export const topFactsOf = (db, categoryId, limit) => prepareOnce(db, `
+  SELECT id, category, fact, consolidated_count, created_at FROM facts WHERE ontology_category_id = ? AND +is_active = 1
+  ORDER BY consolidated_count DESC, created_at DESC, id LIMIT ?`).all(categoryId, limit);

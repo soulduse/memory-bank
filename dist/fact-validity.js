@@ -1,93 +1,101 @@
+import { oneLine } from './text.js';
 /**
- * Save-time validity for facts and ontology names.
- *
- * Prompt templates leaked into the store once (created 2026-06-12~16, still
- * active on 2026-10-03): fact text '...', 'concise statement', 'fact in English',
- * '[concise sentence describing the fact]', category
- * 'decision|preference|pattern|knowledge|constraint', scope '...' /
- * 'project|global', and four ontology domains named 'domain name',
- * 'existing or new domain name', '...', 'existing or new'. The '...' facts
- * alone filled 183 injection slots. Nothing on the write path rejected them
- * because every check was "is it a non-empty string". These predicates are
- * that missing check, in one place: insertFact and updateFact (fact-db.ts),
- * the extractor, the consolidator's merged_fact, ontology domain/category
- * creation and the classifier's name sanitizer, and cross-device sync import.
- *
- * Deliberately NOT enforced: the five-category taxonomy. Real facts still
- * arrive as 'requirement', 'solution', 'process' … (latest 2026-09-29) — they
- * are off-taxonomy content, not template residue, and rejecting them would
- * drop real knowledge. Only shapes that can only come from a template are
- * refused.
+ * What must not be stored as a fact or as a name in the ontology: what a prompt left behind. A model that finds nothing
+ * to say repeats the form it was given, and what it repeats was once shown in every session. Refused is only what can
+ * be nothing else: an unusual category is odd, but its fact is a real one.
  */
 export const VALID_SCOPE_TYPES = new Set(['global', 'project']);
-/** Placeholder phrases seen in, or one edit away from, the leaked templates. */
-const PLACEHOLDER_TEXTS = new Set([
+/** Words of the templates, and what is one edit away from them. */
+const PLACEHOLDERS = new Set([
     'concise statement', 'fact', 'fact text', 'the fact', 'fact in english', 'one sentence', 'statement',
-    'domain', 'domain name', 'category', 'category name', 'name',
-    'existing or new', 'existing or new domain name', 'existing or new category name',
-    'new domain', 'new category', 'new domain name', 'new category name',
-    // consolidator.ts output-format example before 2026-10-03
-    'final sentence for merge/replace', 'final sentence',
+    'domain', 'domain name', 'category', 'category name', 'name', 'existing or new', 'existing or new domain name', 'existing or new category name',
+    'new domain', 'new category', 'new domain name', 'new category name', 'final sentence for merge/replace', 'final sentence',
 ]);
-function norm(s) {
-    return s.replace(/\s+/g, ' ').trim().toLowerCase().replace(/[.:;,!?…]+$/, '').trim();
-}
+/** An example that reads like a fact comes back as one. These were in the prompt of the extraction, which now shows a form. */
+const PROMPT_EXAMPLES = new Set(['user uses riverpod for state management', '사용자는 상태 관리에 riverpod을 사용한다']);
+const withoutEnd = (text) => oneLine(text).replace(/[.:;,!?…]+$/, '').trim();
+const words = (text) => withoutEnd(text).toLowerCase();
 function placeholderReason(text) {
     if (text.trim() === '')
         return 'empty';
-    // Only punctuation/symbols ('...', '?', ':', '—') — the '...' template value
-    // and its kin. Measured 2026-10-03: no other stored fact, category or ontology
-    // name (42,663 facts incl. inactive) is made of these alone.
     if (/^[\p{P}\p{S}\s]+$/u.test(text))
         return 'punctuation-only';
-    if (PLACEHOLDER_TEXTS.has(norm(text)))
+    if (PLACEHOLDERS.has(words(text)))
         return 'template-placeholder';
-    // A short value that is entirely one bracketed slot: '[concise sentence describing the fact]'
-    if (/^\s*[\[<{][^\]>}]{0,80}[\]>}]\s*$/.test(text))
-        return 'bracket-placeholder';
-    return null;
+    return /^\s*[\[<{][^\]>}]{0,80}[\]>}]\s*$/.test(text) ? 'bracket-placeholder' : null;
 }
-/** An option list ('a|b|c') or a bare slot is template syntax, never a label. */
-function labelReason(label) {
-    const reason = placeholderReason(label);
-    if (reason)
-        return reason;
-    if (/[|<>{}\[\]]/.test(label))
-        return 'template-syntax';
-    return null;
-}
+/** No name has the signs of a template in it. */
+const nameReason = (name) => placeholderReason(name) ?? (/[|<>{}\[\]]/.test(name) ? 'template-syntax' : null);
 /**
- * Why this text must not become a fact's body, or null. For writers that only
- * set the text (updateFact, the consolidator's merged_fact).
+ * Sentences that say where the project of the session is, that it is a git repository or which branch it is on. Every
+ * session is told these, so every session gave them back. A sentence with anything else in it is not one of them.
  */
+const SESSION_ENVIRONMENT = (() => {
+    const place = String.raw `[~/][^\s,;]*`;
+    const branch = String.raw `(?:the )?[\w./-]+ branch`;
+    const owner = String.raw `(?:the |this |(?:the )?user'?s )?`;
+    const project = String.raw `(?:project|repository|repo|codebase)(?: repository)?`;
+    const works = String.raw `(?:the )?user (?:is(?: currently)? working|works)`;
+    return [
+        String.raw `${owner}${project} is located (?:at|in|under) ${place}`,
+        String.raw `${owner}(?:[\w.-]+ )?${project} is a git repo(?:sitory)?(?: (?:located )?(?:at|in) ${place})?(?: on ${branch})?`,
+        String.raw `${owner}(?:[\w.-]+ )?${project} is(?: currently)? on ${branch}`,
+        String.raw `${works} (?:in|with|on|within) (?:a |an |the )?(?:[\w.-]+ )?(?:git )?${project}(?: called ['"][^'"]+['"])? (?:located )?(?:at|in) ${place}(?: on ${branch})?`,
+        String.raw `${works} (?:in|within|from) (?:the )?${place}(?: directory)?(?:,? which is a git repo(?:sitory)?)?(?: on ${branch})?`,
+        String.raw `(?:the )?user is(?: currently)? on ${branch}(?: of (?:the|this|their) (?:repository|repo|project))?`,
+    ].map((sentence) => new RegExp(`^${sentence}$`, 'i'));
+})();
+/** Why a text must not be the sentence of a fact, or null. */
 export function factTextRejectReason(text) {
     if (typeof text !== 'string')
         return 'fact-not-string';
     const reason = placeholderReason(text);
-    return reason ? `fact-${reason}` : null;
+    return reason && `fact-${reason}`;
 }
-/** Why this fact must not be stored, or null when it is acceptable. */
-export function factRejectReason(p) {
-    const textReason = factTextRejectReason(p.fact);
-    if (textReason)
-        return textReason;
-    if (typeof p.category !== 'string')
+/** Why a text must not be the Korean sentence of a fact, or null. A fact need not have one. */
+export function factKrRejectReason(text) {
+    if (text === undefined || text === null)
+        return null;
+    return factTextRejectReason(text) ?? (PROMPT_EXAMPLES.has(words(text)) ? 'fact-prompt-example' : null);
+}
+/**
+ * Why this must not be stored as a new fact, or null. Examples and the environment are refused only here: some are
+ * stored already, and to refuse them in an update too would stop every merge with one of those.
+ */
+export function factRejectReason({ fact, category, scope_type }) {
+    const reason = factTextRejectReason(fact);
+    if (reason)
+        return reason;
+    if (PROMPT_EXAMPLES.has(words(fact)))
+        return 'fact-prompt-example';
+    if (SESSION_ENVIRONMENT.some((sentence) => sentence.test(withoutEnd(fact))))
+        return 'fact-session-environment';
+    if (typeof category !== 'string')
         return 'category-not-string';
-    const categoryReason = labelReason(p.category);
-    if (categoryReason)
-        return `category-${categoryReason}`;
-    if (typeof p.scope_type !== 'string' || !VALID_SCOPE_TYPES.has(p.scope_type))
-        return 'invalid-scope';
-    return null;
+    const ofCategory = nameReason(category);
+    if (ofCategory)
+        return `category-${ofCategory}`;
+    return VALID_SCOPE_TYPES.has(scope_type) ? null : 'invalid-scope';
 }
-/** Why this ontology domain/category name must not be stored, or null. */
+/** Why a name must not be that of a domain or a category of the ontology, or null. */
 export function ontologyNameRejectReason(name) {
     if (typeof name !== 'string')
         return 'not-string';
-    const reason = labelReason(name);
-    if (reason)
-        return reason;
-    if (/^existing or new\b/i.test(name.trim()))
-        return 'template-placeholder';
-    return null;
+    return nameReason(name) ?? (/^existing or new\b/i.test(name.trim()) ? 'template-placeholder' : null);
 }
+/** The five categories, each with other names that models gave: a search by category knows only the five. */
+const NAMES = {
+    decision: ['decision', 'decisions'],
+    preference: ['preference', 'preferences'],
+    pattern: ['pattern', 'patterns', 'convention', 'conventions', 'process', 'solution', 'bugfix', 'bug fix'],
+    knowledge: ['knowledge', 'project', 'project knowledge', 'configuration', 'feature', 'architecture'],
+    constraint: ['constraint', 'constraints', 'requirement', 'requirements'],
+};
+const CATEGORY_OF = new Map(Object.entries(NAMES).flatMap(([category, names]) => names.map((name) => [name, category])));
+/** The category a name stands for. One nobody knows is knowledge, and `known` false: the fact is kept. */
+export function normalizeCategory(name) {
+    const category = CATEGORY_OF.get(oneLine(name).toLowerCase());
+    return { category: category ?? 'knowledge', known: category !== undefined };
+}
+/** The category that is printed for a stored fact: one of the five, whatever an older version or another program stored. */
+export const categoryLabel = (category) => (typeof category === 'string' ? normalizeCategory(category).category : 'knowledge');

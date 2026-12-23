@@ -1,35 +1,29 @@
+import type { FactCategory } from './types.js';
 /**
- * Save-time validity for facts and ontology names.
- *
- * Prompt templates leaked into the store once (created 2026-06-12~16, still
- * active on 2026-10-03): fact text '...', 'concise statement', 'fact in English',
- * '[concise sentence describing the fact]', category
- * 'decision|preference|pattern|knowledge|constraint', scope '...' /
- * 'project|global', and four ontology domains named 'domain name',
- * 'existing or new domain name', '...', 'existing or new'. The '...' facts
- * alone filled 183 injection slots. Nothing on the write path rejected them
- * because every check was "is it a non-empty string". These predicates are
- * that missing check, in one place: insertFact and updateFact (fact-db.ts),
- * the extractor, the consolidator's merged_fact, ontology domain/category
- * creation and the classifier's name sanitizer, and cross-device sync import.
- *
- * Deliberately NOT enforced: the five-category taxonomy. Real facts still
- * arrive as 'requirement', 'solution', 'process' … (latest 2026-09-29) — they
- * are off-taxonomy content, not template residue, and rejecting them would
- * drop real knowledge. Only shapes that can only come from a template are
- * refused.
+ * What must not be stored as a fact or as a name in the ontology: what a prompt left behind. A model that finds nothing
+ * to say repeats the form it was given, and what it repeats was once shown in every session. Refused is only what can
+ * be nothing else: an unusual category is odd, but its fact is a real one.
  */
 export declare const VALID_SCOPE_TYPES: ReadonlySet<string>;
-/**
- * Why this text must not become a fact's body, or null. For writers that only
- * set the text (updateFact, the consolidator's merged_fact).
- */
+/** Why a text must not be the sentence of a fact, or null. */
 export declare function factTextRejectReason(text: unknown): string | null;
-/** Why this fact must not be stored, or null when it is acceptable. */
-export declare function factRejectReason(p: {
+/** Why a text must not be the Korean sentence of a fact, or null. A fact need not have one. */
+export declare function factKrRejectReason(text: unknown): string | null;
+/**
+ * Why this must not be stored as a new fact, or null. Examples and the environment are refused only here: some are
+ * stored already, and to refuse them in an update too would stop every merge with one of those.
+ */
+export declare function factRejectReason({ fact, category, scope_type }: {
     fact: unknown;
     category: unknown;
     scope_type: unknown;
 }): string | null;
-/** Why this ontology domain/category name must not be stored, or null. */
+/** Why a name must not be that of a domain or a category of the ontology, or null. */
 export declare function ontologyNameRejectReason(name: unknown): string | null;
+/** The category a name stands for. One nobody knows is knowledge, and `known` false: the fact is kept. */
+export declare function normalizeCategory(name: string): {
+    category: FactCategory;
+    known: boolean;
+};
+/** The category that is printed for a stored fact: one of the five, whatever an older version or another program stored. */
+export declare const categoryLabel: (category: unknown) => FactCategory;

@@ -1,10 +1,11 @@
-export declare function ledgerDir(): string;
-/** 파일명 안전화: uuid/영숫자/dash/underscore 외 전부 제거. 빈 결과면 null. */
-export declare function sanitizeSessionId(sessionId: string | undefined | null): string | null;
-/** 세션의 기존 주입 id 집합. 없거나 깨졌으면 빈 집합 (fail-open). */
-export declare function loadLedger(sessionId: string | undefined | null): Set<string>;
+import type { Fact } from './types.js';
+export declare const loadLedger: (sessionId: string | null | undefined) => Set<string>;
+/** Tells how the session knows a fact as it is worded now: from a line of its own, from another fact's, or not. */
+export declare function knownTo(sessionId: string | null | undefined): (fact: Fact, sentenceKey: string) => 'fact' | 'sentence' | null;
+/** Note what a delivered block showed. The ledger is not read for that, so what the caller has read is not used. */
+export declare function appendLedger(sessionId: string | null | undefined, _read: Set<string>, keys: string[]): void;
 /**
- * 신규 주입 id 를 원장에 추가 저장. 삽입순 유지 + MAX_IDS(800) 상한(oldest evict).
- * 저장 시 7일 지난 다른 세션 원장을 opportunistic 정리.
+ * Forget what a session was shown: a compaction took it out of the conversation. Returns how many keys there were,
+ * null without a usable session id. Throws when the file stays: those facts would not be shown again.
  */
-export declare function appendLedger(sessionId: string | undefined | null, existing: Set<string>, newIds: string[]): void;
+export declare function resetLedger(sessionId: string | null | undefined): number | null;

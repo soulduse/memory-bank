@@ -17,48 +17,65 @@ export interface ConversationExchange {
   archivePath: string;
   lineStart: number;
   lineEnd: number;
-
-  // Conversation structure
   parentUuid?: string;
   isSidechain?: boolean;
-
-  // Session context
   sessionId?: string;
   cwd?: string;
   gitBranch?: string;
   claudeVersion?: string;
-
-  // Thinking metadata
-  model?: string;
+  model?: string; // the last model that is named in the answer
   thinkingLevel?: string;
   thinkingDisabled?: boolean;
   thinkingTriggers?: string; // JSON array
-
-  // Coding agent that generated this exchange
-  codingAgent?: string; // e.g., 'claude-code', 'codex', 'opencode', 'custom-agent'
-
-  // Tool calls (populated separately)
+  codingAgent?: string; // 'claude-code', 'codex', 'grok', 'gemini', 'opencode', …
   toolCalls?: ToolCall[];
+  /** From the parser, not stored: where each message of the answer starts in `assistantMessage`, and its line in the transcript. */
+  assistantLines?: Array<{ start: number; line: number }>;
+}
+
+/** The part of a turn that matched a search: what a result shows, and where to read around it. */
+export interface MatchedPassage {
+  role: 'user' | 'assistant';
+  /** Character range in the turn's stored message of that role. */
+  start: number;
+  end: number;
+  /** The line of the transcript that holds it, null when it is not known. */
+  line: number | null;
+  text: string;
 }
 
 export interface SearchResult {
   exchange: ConversationExchange;
-  similarity: number;
+  /** The passages of the turn an answer shows, in reading order - none for a hit far weaker than the first. */
+  passages?: MatchedPassage[];
+  /** Line of the message to read first (passage-search.ts lineToRead) - null when no line is known. */
+  readLine?: number | null;
+  /** Cosine similarity to the query — absent for a hit only the keyword pass found. */
+  similarity?: number;
+  /** Which pass found the hit ('both' = the vector and the keyword pass agree). */
+  matchedBy?: 'vector' | 'text' | 'both';
   snippet: string;
 }
 
 export interface MultiConceptResult {
   exchange: ConversationExchange;
   snippet: string;
+  /** Similarity of the conversation to each concept (NaN when unknown: a keyword match with no stored vector). */
   conceptSimilarities: number[];
   averageSimilarity: number;
+  /**
+   * 'keyword': one exchange contains every word of every concept (listed first).
+   * 'conversation': the conversation has every word, spread over its exchanges or in its project's name.
+   * 'semantic': every concept has a semantically near exchange in the conversation.
+   */
+  matchedBy?: 'keyword' | 'conversation' | 'semantic';
+  /** As in SearchResult. */
+  passages?: MatchedPassage[];
+  readLine?: number | null;
 }
-
-// === Fact Types ===
 
 export type FactCategory = 'decision' | 'preference' | 'pattern' | 'knowledge' | 'constraint';
 export type FactScopeType = 'global' | 'project';
-export type FactRelation = 'DUPLICATE' | 'CONTRADICTION' | 'EVOLUTION' | 'INDEPENDENT';
 
 export interface Fact {
   id: string;
@@ -69,12 +86,16 @@ export interface Fact {
   source_exchange_ids: string[];
   embedding: Float32Array | null;
   created_at: string;
+  /** Effective date of the current statement, when known after consolidation. */
+  content_at?: string | null;
+  /** ISO start/end of the current statement's source evidence, excluding prior revisions. */
+  statement_window?: string;
   updated_at: string;
   consolidated_count: number;
   is_active: boolean;
   ontology_category_id?: string | null;
-  coding_agent?: string | null; // e.g., 'claude-code', 'codex', 'opencode'
-  /** User-assigned free-form labels. Never written by the automatic pipeline. */
+  coding_agent?: string | null;
+  /** User labels. The verified marker belongs to the reviewed sentence. */
   tags?: string[];
 }
 
@@ -88,11 +109,6 @@ export interface FactRevision {
   created_at: string;
 }
 
-export interface FactSearchResult {
-  fact: Fact;
-  similarity: number;
-}
-
 export interface ExtractedFact {
   fact: string;
   fact_kr?: string;
@@ -100,14 +116,6 @@ export interface ExtractedFact {
   scope_type: FactScopeType;
   confidence: number;
 }
-
-export interface ConsolidationResult {
-  relation: FactRelation;
-  merged_fact: string;
-  reason: string;
-}
-
-// === Ontology Types ===
 
 export interface OntologyDomain {
   id: string;
@@ -144,16 +152,10 @@ export interface AvatarResponse {
     relevance: number;
   }>;
   confidence: number;
+  /** `relation`: what the fact is to the one it was found through (related-format.ts). */
   relatedDecisions: Array<{
     fact: Fact;
-    relation: RelationType;
+    relation: string;
   }>;
 }
 
-export interface DomainTree {
-  domain: OntologyDomain;
-  categories: Array<{
-    category: OntologyCategory;
-    facts: Fact[];
-  }>;
-}

@@ -1,0 +1,8 @@
+[
+  { "id": "kept-number-stamped-too-late", "bugs": [], "test": "test/shared.test.ts", "source": "src/unchanged.ts",
+    "from": "    entry.own = ownWrites(); // `make` may use temporary tables\n",
+    "to": "    entry.own = ownWrites();\n    entry.others = db.pragma('data_version', { simple: true });\n" },
+  { "id": "own-writes-not-noticed", "bugs": [], "test": "test/shared.test.ts", "source": "src/unchanged.ts",
+    "from": " || entry.own !== ownWrites())",
+    "to": ")" }
+]

@@ -1,7 +1,7 @@
 import crypto from 'node:crypto';
+import fs from 'node:fs';
 import readline from 'node:readline';
-import { createArchiveReadStream } from './archive-io.js';
-import { slugifyPath } from './project-canon.js';
+import { hasExclusionMarker } from './conversation-guard.js';
 
 export const CODEX_NORMALIZATION_VERSION = 2;
 
@@ -15,6 +15,9 @@ const INJECTED_CONTEXT_PREFIXES = [
   '<plugins_instructions>',
   '<collaboration_mode>',
 ];
+
+/** The folder of the archive a conversation goes into: as Claude Code names it for a path of plain letters. */
+export const slugifyPath = (folder: string): string => folder.replace(/[/._]/g, '-');
 
 interface CodexContentBlock {
   type?: string;
@@ -60,7 +63,12 @@ interface NormalizedMessage {
 }
 
 export interface CodexNormalizationResult {
+  /** The session it belongs to: for a sub-agent the one that started it. */
   sessionId: string;
+  /** Its own id. A sub-agent's rollout has that of its session as well, in a second record. */
+  rolloutId: string;
+  /** A message of the user holds an exclusion marker, be it in what the host puts before the words, which is not kept. */
+  excluded: boolean;
   cwd: string;
   project: string;
   cliVersion?: string;
@@ -87,7 +95,8 @@ export function redactCodexSecrets(text: string): string {
     .replace(/\bAKIA[0-9A-Z]{16}\b/g, '[REDACTED]')
     .replace(/\b(Bearer\s+)[A-Za-z0-9._~+/-]{20,}/gi, '$1[REDACTED]')
     .replace(
-      /\b(api[_-]?key|access[_-]?token|auth[_-]?token|password|private[_-]?key|client[_-]?secret)\b(\s*[:=]\s*)("[^"\n]+"|'[^'\n]+'|[^\s,;]+)/gi,
+      // Not \b in front: `_` is a letter for it, and OPENAI_API_KEY=… went through.
+      /(?<![A-Za-z0-9])(api[_-]?key|access[_-]?token|auth[_-]?token|bot[_-]?token|secret[_-]?(?:access[_-]?)?key|password|private[_-]?key|client[_-]?secret)\b(["']?\s*[:=]\s*)("[^"\n]+"|'[^'\n]+'|[^\s,;]+)/gi,
       '$1$2[REDACTED]',
     );
 }
@@ -121,10 +130,11 @@ function toolName(payload: CodexPayload): string {
  * reasoning, tool inputs, and tool outputs are intentionally excluded.
  */
 export async function normalizeCodexRollout(filePath: string): Promise<CodexNormalizationResult> {
-  const stream = createArchiveReadStream(filePath);
-  const rl = readline.createInterface({ input: stream, crlfDelay: Infinity });
+  const rl = readline.createInterface({ input: fs.createReadStream(filePath), crlfDelay: Infinity });
 
   let sessionId = '';
+  let rolloutId = '';
+  let excluded = false;
   let cwd = '';
   let cliVersion: string | undefined;
   let gitBranch: string | undefined;
@@ -141,6 +151,7 @@ export async function normalizeCodexRollout(filePath: string): Promise<CodexNorm
 
       if (record.type === 'session_meta') {
         sessionId = payload.id || sessionId;
+        rolloutId ||= sessionId;
         cwd = payload.cwd || cwd;
         cliVersion = payload.cli_version || cliVersion;
         gitBranch = payload.git?.branch || gitBranch;
@@ -159,6 +170,7 @@ export async function normalizeCodexRollout(filePath: string): Promise<CodexNorm
 
       if (payload.type === 'message' && (payload.role === 'user' || payload.role === 'assistant')) {
         const role = payload.role;
+        if (role === 'user' && Array.isArray(payload.content)) excluded ||= payload.content.some(({ text }) => typeof text === 'string' && hasExclusionMarker(text));
         const text = textFromContent(payload.content, role);
         if (!text) continue;
         messages.push({
@@ -187,6 +199,7 @@ export async function normalizeCodexRollout(filePath: string): Promise<CodexNorm
   }
 
   sessionId ||= sessionIdFromFile(filePath);
+  rolloutId ||= sessionId;
   const project = cwd ? slugifyPath(cwd) : '-unknown-codex-project';
   const header = JSON.stringify({
     type: 'codex-normalization',
@@ -219,6 +232,8 @@ export async function normalizeCodexRollout(filePath: string): Promise<CodexNorm
 
   return {
     sessionId,
+    rolloutId,
+    excluded,
     cwd,
     project,
     cliVersion,

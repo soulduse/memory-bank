@@ -1,6 +1,13 @@
 export declare const CODEX_NORMALIZATION_VERSION = 2;
+/** The folder of the archive a conversation goes into: as Claude Code names it for a path of plain letters. */
+export declare const slugifyPath: (folder: string) => string;
 export interface CodexNormalizationResult {
+    /** The session it belongs to: for a sub-agent the one that started it. */
     sessionId: string;
+    /** Its own id. A sub-agent's rollout has that of its session as well, in a second record. */
+    rolloutId: string;
+    /** A message of the user holds an exclusion marker, be it in what the host puts before the words, which is not kept. */
+    excluded: boolean;
     cwd: string;
     project: string;
     cliVersion?: string;

@@ -1,222 +1,269 @@
-# QA Test Plan — 프롬프트 훅 네이티브 씬 클라이언트 + 검색 연결 mmap (2026-11-02, /team, Rust 전환 분석 권고 2·4)
+# QA Test Plan — 공용 서버 기동 잠금 PID 재사용 가드 및 다중 에이전트 동기화 완결 (2026-11-30, /team)
 
-범위: `docs/plans/2026-11-02-native-inject-client.md` (AC-001~AC-011).
-대상: `native/inject-client/`(Rust 크레이트 — 데몬 웜 경로·프롬프트 게이트·원장·로그·node 폴백) · `hooks/inject-context.sh`(바이너리 선택 규칙) ·
-`scripts/build-native-client.sh`·`scripts/native-src-hash.mjs`(SessionStart 비동기 빌드·소스 해시) · `scripts/inject-context.js`(req_id 승계·`client_impl`) ·
-`src/inject-daemon.ts`·`src/inject-core.ts`·`src/inject-log.ts`(`client_impl` 통과) · `src/search.ts`(`PRAGMA mmap_size`) · 릴리스 1.7.9.
-실행 표면: UserPromptSubmit 훅(stdin JSON → stdout 블록), SessionStart 비동기 훅(빌드), 로컬 SQLite 검색 연결. 웹 UI 없음 — 브라우저 QA 해당 없음.
-이전 plan(2026-10-19 Memorilla 적용)은 git 이력(`bdb6d6f` 이전)에 있다.
+범위: `docs/plans/2026-11-30-shared-lock-and-multi-agent-sync.md` (AC-001~AC-002).
+대상: `src/pid-lock.ts` · `src/relay.ts` · `src/indexer.ts` · `src/session-preindex.ts` · `src/sync-cli.ts` · `test/pid-lock.test.ts` · `test/shared-server.test.ts` · `test/sync.test.ts`.
+실행 표면: 로컬 Node.js MCP 서버·중계·동기화 CLI(헤드리스, 웹 UI 변경 없음).
+이전 plan(1.9.0 공용 MCP 서버)은 git 이력(`fed0209`)에 있다.
 
 ## 수용 기준 매핑 (AC Coverage)
 
-- AC-001: 네이티브 클라이언트 웜 경로가 JS 클라이언트와 같다(가짜 데몬 4경우 — stdout 바이트·원장 파일·폴백 사유) → TC-NAT-001, TC-NEG-001, TC-E2E-001
-- AC-002: 프롬프트 게이트 패리티 — skipped 로그 줄 필드가 JS 와 같고 stdout 은 비어 있다 → TC-NAT-002, TC-NEG-003
-- AC-003: 폴백 — 데몬 실패 시 node 스크립트를 같은 `req_id`·사유로 실행하고 stdin 원문을 넘긴다, node 없음은 stderr 1줄 + exit 0 → TC-NAT-003, TC-NEG-002
-- AC-004: 래퍼 선택 규칙 — 해시 일치·실행 가능한 바이너리만 네이티브, 그 밖은 node, 결과 동일 → TC-WRAP-001, TC-NEG-002
-- AC-005: 속도 — 가짜 데몬 기준 네이티브 끝에서 끝 중앙값(7회) ≤ 25ms 이고 JS 의 절반 미만 → TC-PERF-001
-- AC-006: 빌드 스크립트 — cargo 없음·해시 같음·해시 다름 세 경우의 동작 → TC-BUILD-001
-- AC-007: `getSearchDb()` 연결의 `PRAGMA mmap_size` 기본 268435456, env 0 → 0, 잘못된 값 → 기본값 + stderr → TC-MMAP-001
-- AC-008: `client_impl` 이 데몬 로그 줄에 실린다(`native`|`node`, 모르는 값은 버림) → TC-LOG-001
-- AC-009: `npm run build` rc 0 · `npm test` 전체 통과(네이티브 테스트 포함) · SRC_HASH 핀 일치 → TC-BUILD-002, TC-HASH-001
-- AC-010: 릴리스 1.7.9 — 버전 3곳·CHANGELOG·태그·GitHub 릴리스·설치 캐시 → TC-REL-001
-- AC-011: 라이브 — SessionStart 빌드 산출물, 실제 프롬프트 로그 줄의 `plugin_version 1.7.9`·`client_impl native`, 래퍼 끝에서 끝 5회 중앙값 ≤ 40ms → TC-E2E-001
-- AC-012: npm 발행 — 타르볼이 플러그인 런타임 파일만 담는다(hooks.json·plugin.json 이 가리키는 경로 전부·`bin`·`main`·네이티브 소스 포함, 개발·QA·작업 공간 파일 제외), 레지스트리 `memory-bank@1.7.9` 의 `gitHead` 가 발행 커밋 → TC-REL-002
-
-## 공통 전제 조건
-
-- `npm run build` 뒤 `dist/` 가 소스와 같다(JS 클라이언트·데몬·테스트가 `dist/` 를 읽는다).
-- 네이티브 테스트는 이 기계에 cargo 가 있을 때 돈다(`/opt/homebrew/bin/cargo`). cargo 가 없으면 `describe.skipIf` 로 건너뛰되 콘솔에 사유를 남긴다 — 이 저장소의 QA 는 cargo 가 있는 기계에서만 PASS 를 선언한다.
-- 가짜 데몬 소켓은 `/tmp/mbsk-*` 처럼 짧은 경로(unix 소켓 104바이트 한계). 테스트의 index 디렉터리는 `MEMORY_BANK_CONFIG_DIR` 로 격리한다.
-- 라이브 항목(TC-E2E-001·TC-REL-001)은 사용자 디렉터리(`~/.config/superpowers/conversation-index`)와 GitHub 릴리스를 읽는다 — 로그 전문은 `.qa-artifacts/` 에 저장하고 세션 id 는 출력하지 않는다.
+- AC-001: 살아 있는 비-Node 무관 프로세스(예: `/bin/sleep`)가 물려받은 PID 가 적힌 기동 잠금 파일은 1초가 지나면 주인이 없는 것으로 판정되어 회수되고, 살아 있는 Node 프로세스(`process.pid`) 잠금은 보존된다 → TC-LOCK-001, TC-NEG-001
+- AC-002: `MEMORY_BANK_AGENT_SOURCES` 에 등록된 보조 코딩 에이전트 루트의 세션 `.jsonl` 을 `indexSession` 이 탐색·인덱싱하며 전체 빌드·테스트 및 잔존 프로세스 0 검증이 통과한다 → TC-AGENT-001, TC-E2E-001
 
 ## 레벨1 시나리오 (TC-*)
 
-### NAT: 네이티브 클라이언트 패리티
+### LOCK: 기동 잠금 PID 재사용 판별
 
-#### TC-NAT-001: 웜 경로 4경우가 JS 클라이언트와 같다
+#### TC-LOCK-001: 비-Node 프로세스로 재사용된 PID 잠금의 고아 판정 및 회수
 **심각도**: CRITICAL
-- Given: 가짜 데몬(헬퍼 `test/helpers/fake-inject-daemon.ts`) (a) 즉시 `{ok:true, context, ledger_keys}` (b) `{warming:true}` 뒤 `ok` (c) `{ok:false}` (d) 요청을 받고 연결을 끊음; 같은 봉투(prompt·cwd·session_id·transcript_path)
-- When: JS 클라이언트(`node scripts/inject-context.js`)와 네이티브 바이너리를 각각 같은 `MEMORY_BANK_CONFIG_DIR` 아래 돌린다(폴백은 `MEMORY_BANK_NATIVE_TEST_NO_FALLBACK=1` 로 node 실행 대신 사유만 stderr 에 적게 해서 비교)
-- Then: (a)(b) stdout 바이트 동일(`context + "\n"`), 원장 파일 `state/inject-ledger/<sid>.json` 내용 동일(키 순서 포함) · (c)(d) stdout 비어 있고 폴백 사유가 `daemon-error`·`daemon-closed` 로 JS 와 같다 · 데몬이 받은 요청 JSON 의 키 집합이 같다(`prompt, cwd, session_id, client, entrypoint, req_id, client_impl`)
-- verify: `npx vitest run test/native-inject-client.test.ts -t "AC-001"` / evidence: 테스트 이름
+- Given: `/bin/sleep 30` 자식 프로세스를 띄워 살아 있는 비-Node PID 확보 후 `.lock` 파일에 기록(생성 시각 5초 전)
+- When: 다른 중계가 그 잠금을 얻으려 한다(`takeLock`)
+- Then: 주인이 사라진 잠금으로 보고 바로 넘겨받아 46초를 기다리지 않는다. 살아 있는 Node 프로세스(`process.pid`)의 잠금은 넘겨받지 않는다. 두 프로세스가 만나는 모든 순서에서 같다
+- verify: `npx vitest run test/pid-lock.test.ts -t "whose pid was given to another process"` / evidence: `test/pid-lock.test.ts`
 
-#### TC-NAT-002: 프롬프트 게이트 패리티
+### AGENT: 다중 코딩 에이전트 소스
+
+#### TC-AGENT-001: 보조 에이전트 루트 세션 트랜스크립트 탐색 및 인덱싱
+**심각도**: HIGH
+- Given: 기본 `claude-code` 폴더에는 없고 `MEMORY_BANK_AGENT_SOURCES` 로 추가된 보조 에이전트(`codex`) 폴더에만 존재하는 세션 `.jsonl`
+- When: 세션 번호로 색인한다(`preindexSession(sessionId)`)
+- Then: 보조 에이전트 폴더에서 그 세션의 `.jsonl` 을 찾아 색인하고 무엇을 했는지 답한다
+- verify: `npx vitest run test/sync.test.ts -t "indexing one session finds the file"` / evidence: `test/sync.test.ts`
+
+### NEG: 음성 검증
+
+#### TC-NEG-001: 막 생성된(1초 미만) 잠금 및 잘못된 PID 문자열 안전 처리
+**심각도**: HIGH
+- Given: 생성 직후(`ageMs = 0`) 비-Node 또는 죽은 PID 잠금 파일과 비정수 문자열(`""`, `"not-a-pid"`, `"0"`, `"1"`) 잠금 파일
+- When: 다른 프로세스가 그 잠금을 얻으려 한다
+- Then: 1초가 안 된 잠금은 PID 를 적는 중일 수 있으므로 그대로 둔다. 1초가 지나도록 PID 가 적히지 않은 잠금은 넘겨받는다
+- verify: `npx vitest run test/pid-lock.test.ts -t "older build"` / evidence: `test/pid-lock.test.ts`
+
+### E2E: 공용 서버 중계 종단 검증
+
+#### TC-E2E-001: 빌드·번들 무결성 및 8개 동시 중계 세션 공용 서버 연결 완주
 **심각도**: CRITICAL
-- Given: 게이트 입력 11종(작업 알림·슬래시 명령 인자 있음/없음/짧음·system-reminder 뒤 본문/닫히지 않음·local-command·cross-session·teammate·짧은 프롬프트·빈 입력·Codex 봉투)
-- When: 두 클라이언트를 같은 입력으로 실행(데몬 없음)
-- Then: skipped 입력은 stdout 비어 있고 로그 줄의 `status/reason/via/client/has_session/project/prompt_len` 이 같다; 검색 대상 입력(슬래시 인자·reminder 뒤 본문)은 데몬에 보낸 `prompt` 가 JS 와 같다(원문 그대로 — 게이트는 판정만, 검색 질의 추출은 데몬 쪽 `computeInjectResult` 가 한다)
-- verify: `npx vitest run test/native-inject-client.test.ts -t "AC-002"` + `cargo test`(gate 단위 시험 — JS 테스트 입력 재사용) / evidence: 테스트 이름
-
-#### TC-NAT-003: 데몬 실패 → node 폴백 실행
-**심각도**: CRITICAL
-- Given: 데몬 없음(소켓 파일 없음), `PATH` 에 가짜 `node`(받은 env·stdin 을 파일에 기록)
-- When: 네이티브 바이너리 실행
-- Then: 가짜 node 가 `<root>/scripts/inject-context.js` 를 인자로 받고 env 에 `MEMORY_BANK_INJECT_DAEMON_FAILED=no-daemon`·`MEMORY_BANK_INJECT_REQ_ID=<네이티브가 만든 id>` 가 있으며 stdin 원문이 바이트 그대로 전달된다; `PATH` 에 node 가 없으면 stderr 1줄(`inject-client: node not found — …`) + exit 0 + stdout 비어 있음
-- verify: `npx vitest run test/native-inject-client.test.ts -t "AC-003"` / evidence: 테스트 이름
-
-### WRAP·BUILD: 래퍼와 빌드
-
-#### TC-WRAP-001: 래퍼의 바이너리 선택 규칙
-**심각도**: HIGH
-- Given: `MEMORY_BANK_NATIVE_CLIENT` 로 가짜 바이너리(stdout 에 `NATIVE` 를 쓰는 셸 스크립트) 지정, 옆에 `.srchash`
-- When: `bash hooks/inject-context.sh`(등록된 명령 문자열 그대로) 를 ① 해시 일치 ② 해시 불일치 ③ 파일 없음 ④ 실행 권한 없음 으로 실행
-- Then: ① stdout `NATIVE` ② ③ ④ node 경로 실행(가짜 node 가 `NODE` 출력) — 넷 모두 exit 0
-- verify: `npx vitest run test/inject-hook-wrapper.test.ts` / evidence: 테스트 이름
-
-#### TC-BUILD-001: SessionStart 빌드 스크립트 세 경우
-**심각도**: HIGH
-- Given: `scripts/build-native-client.sh`, 격리 `MEMORY_BANK_CONFIG_DIR`
-- When: ① `PATH` 에 cargo 없음(+ `CARGO_HOME` 비움) ② 바이너리·`.srchash` 가 이미 `SRC_HASH` 와 같음 ③ `.srchash` 가 다름(가짜 cargo 가 바이너리 파일을 만든다)
-- Then: ① stderr "cargo 없음 — node 경로 유지", exit 0, 파일 변화 없음 ② exit 0, 로그 1줄 "up to date", 파일 mtime 불변 ③ `<indexDir>/bin/memory-bank-inject-client` 와 `.srchash` 가 교체(임시 이름 → rename), `logs/native-build.log` 에 1줄
-- verify: `npx vitest run test/build-native-client.test.ts` / evidence: 테스트 이름
-
-#### TC-HASH-001: SRC_HASH 핀
-**심각도**: HIGH
-- Given: `native/inject-client/SRC_HASH`(커밋), `scripts/native-src-hash.mjs`
-- When: 해시 계산 스크립트 실행
-- Then: 출력 16자가 커밋된 값과 같다(다르면 소스를 바꾸고 핀을 안 올린 것 — 실패)
-- verify: `npx vitest run test/native-src-hash.test.ts` / evidence: 테스트 이름
-
-#### TC-BUILD-002: 빌드·전체 테스트
-**심각도**: CRITICAL
-- 단계: `npm run build > .qa-artifacts/build.log 2>&1` → `npm test > .qa-artifacts/test.log 2>&1`
-- 기대: 두 rc 0, 실패 테스트 0, 네이티브 테스트가 skip 이 아니라 실행됨(로그에 "cargo 없음" 없음)
-- 증거: 두 로그
-
-### PERF·MMAP·LOG
-
-#### TC-PERF-001: 네이티브 끝에서 끝 지연
-**심각도**: HIGH
-- Given: 즉시 응답 가짜 데몬, 20자 이상 프롬프트
-- When: 네이티브·JS 각 7회 실행, 벽시계 측정
-- Then: 네이티브 중앙값 ≤ 25ms, JS 중앙값의 절반 미만(두 수치 출력)
-- verify: `npx vitest run test/native-inject-client.test.ts -t "AC-005"` / evidence: 테스트 출력 두 숫자
-
-#### TC-MMAP-001: 검색 연결 mmap
-**심각도**: HIGH
-- Given: 임시 DB(`MEMORY_BANK_DB_PATH`)
-- When: `getSearchDb()` 뒤 `PRAGMA mmap_size` 조회 — env 없음 / `MEMORY_BANK_SQLITE_MMAP_BYTES=0` / `=abc`
-- Then: 268435456 / 0 / 268435456 + stderr 1줄; 쓰기 연결(`initDatabase` 직접)은 건드리지 않음(기본 0 그대로)
-- verify: `npx vitest run test/search-perf-guards.test.ts -t "mmap"` / evidence: 테스트 이름
-
-#### TC-LOG-001: client_impl 로그 필드
-**심각도**: MEDIUM
-- Given: 실제 데몬(`startInjectDaemon`, computeInjectResult 모킹)
-- When: 요청에 `client_impl: "native"` / `"node"` / `"other"` / 없음
-- Then: computeInjectResult 가 받은 meta 가 `native` / `node` / undefined / undefined 이고 JS 클라이언트는 `client_impl: "node"` 를 보낸다
-- verify: `npx vitest run test/inject-daemon-protocol.test.ts -t "client_impl"` / evidence: 테스트 이름
-
-### REL: 릴리스
-
-#### TC-REL-001: 릴리스 표면 1.7.9
-**심각도**: HIGH
-- 단계: `git show HEAD:package.json`·`.claude-plugin/plugin.json`·`.claude-plugin/marketplace.json` 버전 → CHANGELOG `## [1.7.9]` → `git tag v1.7.9` 존재 → `gh release view v1.7.9` → `ls ~/.claude/plugins/cache/memory-bank-dev/memory-bank/1.7.9`
-- 기대: 전부 1.7.9, 릴리스 노트에 네이티브 클라이언트·mmap·`client_impl`
-- 증거: 명령 출력 `.qa-artifacts/release-1.7.9.log`
-
-#### TC-REL-002: npm 타르볼 내용
-**심각도**: HIGH
-- Given: `package.json` 의 `files` 화이트리스트 + `publishConfig.access=public`, `.npmignore` 의 `/src/`(깊이 고정)
-- When: 테스트가 저장소 루트에서 `npm pack --dry-run --json --ignore-scripts` 를 돌려 파일 목록을 읽는다(작업 트리의 추적되지 않은 로컬 파일도 같은 규칙으로 걸러진다)
-- Then: hooks.json·plugin.json 이 `${CLAUDE_PLUGIN_ROOT}/` 로 가리키는 파일 전부(8개 이상), `bin` 4개·`main` 대상, `native/inject-client/{Cargo.toml,Cargo.lock,SRC_HASH}` 와 디스크의 `.rs` 전건이 들어 있고, `.codex/`·`.claude/`·`docs/`·`bench/`·`test/`·`src/`·`vercel/`·`.qa-*`·`CLAUDE.md`·`CODEX.md`·`marketplace.json`·`.env*` 는 없다. 압축 전 20MB 미만
-- verify: `npx vitest run test/npm-pack-contents.test.ts` / evidence: 테스트 이름(3건)
-- 발행 뒤(자격 있을 때): `npm view memory-bank@1.7.9 version gitHead dist.fileCount` 가 1.7.9·발행 커밋·테스트가 본 파일 수와 같다 → `.qa-artifacts/npm-publish.log`
-
-### NEG: 금지 동작이 일어나지 않음
-
-#### TC-NEG-001: 블록을 두 번 쓰지 않는다
-**심각도**: HIGH
-- Given: 데몬이 `ok` 줄을 보낸 뒤 바로 연결을 끊음(응답 전체는 한 줄로 도착)
-- When: 네이티브 실행
-- Then: stdout 에 블록이 정확히 한 번, 폴백(node) 실행 없음 — 응답을 전부 받은 뒤 한 번에 쓰고, 쓰기 시작 뒤에는 폴백하지 않는다
-- verify: `npx vitest run test/native-inject-client.test.ts -t "NEG-001"` / evidence: 테스트 이름
-
-#### TC-NEG-002: 옛 바이너리는 쓰지 않는다
-**심각도**: HIGH
-- Given: 해시가 다른 바이너리(`.srchash` 불일치) 또는 `.srchash` 파일 없음
-- When: 래퍼 실행
-- Then: node 경로로 간다(가짜 바이너리는 실행되지 않는다 — 실행되면 마커 파일을 만들도록 해 부재를 단언)
-- verify: `npx vitest run test/inject-hook-wrapper.test.ts -t "NEG-002"` / evidence: 테스트 이름
-
-#### TC-NEG-003: 입력이 없으면 검색하지 않는다
-**심각도**: MEDIUM
-- Given: stdin 비어 있음(또는 TTY), env `USER_PROMPT` 없음
-- When: 네이티브 실행
-- Then: exit 0, stdout 비어 있음, 로그 줄 `status: skipped, reason: empty, via: client` (JS 와 같다), 데몬 연결 없음
-- verify: `npx vitest run test/native-inject-client.test.ts -t "NEG-003"` / evidence: 테스트 이름
-
-### 저니 (E2E)
-
-#### TC-E2E-001: 설치된 플러그인에서 실제 프롬프트 주입(라이브)
-**심각도**: CRITICAL
-**대상**: ① 이 기계의 설치 캐시 1.7.9(`~/.claude/plugins/cache/memory-bank-dev/memory-bank/1.7.9`) ② 배포 URL: 해당 없음(로컬 플러그인 — `post_deploy` 는 `not_applicable` + 사유)
-**여정 단계**:
-1. 릴리스 뒤 설치 캐시 1.7.9 디렉터리 확인 → `bash <cache>/scripts/build-native-client.sh` 를 SessionStart 와 같은 명령으로 실행 → `<indexDir>/bin/memory-bank-inject-client` + `.srchash` 생성, `logs/native-build.log` 1줄
-2. 데몬이 떠 있는 상태(이 세션의 MCP 서버 1.7.9 — 없으면 `node <cache>/dist/mcp-server.js` 를 띄워 소켓 생성 확인)에서 UserPromptSubmit 봉투를 `bash <cache>/hooks/inject-context.sh` 에 5회 넣어 끝에서 끝 시간 측정 — **회차·클라이언트마다 다른 `session_id`** 로(같은 id 는 두 번째부터 dedup 되어 빈 블록이 나와 비교가 공허해진다), 블록이 비어 있지 않고 네이티브·node 바이트가 같은지 본다. 릴리즈 전에는 HEAD 체크아웃을 `<cache>` 자리에 두고 같은 단계를 돌린다(릴리즈 전 다리); 설치 캐시 다리는 릴리즈 뒤 AC-011.
-3. 주입 로그 마지막 줄들에 `plugin_version 1.7.9`·`client_impl native`·`via daemon` 이 찍힌다
-4. 5회 중앙값 ≤ 40ms(데몬 웜) — 네이티브 전 같은 봉투의 JS 경로 5회와 비교 수치 기록
-**기대 결과**: 여정 무중단 완주, 블록 출력(또는 `no-match`)이 JS 경로와 같은 내용, 로그에 세션 id 평문 없음(`session_key` 만)
-**증거**: `.qa-artifacts/e2e-live.log`
+- **여정 단계**:
+  1. `npm run build` 로 `dist/` 및 `dist/mcp-server.js` 번들·스탬프 생성
+  2. 비-Node 프로세스 PID 가 적힌 낡은 `.lock` 이 있는 상태에서 중계 세션 연결 → 45초 지연 없이 즉시 새 공용 서버 기동 및 `initialize`·`tools/list` 응답 확인
+  3. 8개 동시 세션 연결 및 전체 `npm test` 통과 확인
+- **기대 결과**: 지연 없이 공용 서버 1개 연결 완주, `relay` 번들 외부 의존성 0건 유지, 스위트 종료 후 잔존 프로세스 0
+- 증거: `.qa-artifacts/mb-test.log`
 
 ## 시나리오 요약
 
-| 카테고리 | TC | 심각도 |
-|---|---|---|
-| NAT | TC-NAT-001·002·003 | CRITICAL ×3 |
-| WRAP·BUILD | TC-WRAP-001·TC-BUILD-001·TC-HASH-001·TC-BUILD-002 | HIGH ×3 · CRITICAL ×1 |
-| PERF·MMAP·LOG | TC-PERF-001·TC-MMAP-001·TC-LOG-001 | HIGH ×2 · MEDIUM ×1 |
-| REL | TC-REL-001·TC-REL-002 | HIGH ×2 |
-| NEG | TC-NEG-001·002·003 | HIGH ×2 · MEDIUM ×1 |
-| E2E | TC-E2E-001 | CRITICAL |
+| 카테고리 | CRITICAL | HIGH | MEDIUM | 합계 |
+|---|---|---|---|---|
+| LOCK | 1 | 0 | 0 | 1 |
+| AGENT | 0 | 1 | 0 | 1 |
+| NEG | 0 | 1 | 0 | 1 |
+| E2E | 1 | 0 | 0 | 1 |
+| 합계 | 2 | 2 | 0 | 4 |
 
-총 15 TC — CRITICAL 5 · HIGH 8 · MEDIUM 2. E2E 1 · NEG 3.
-검증 레벨 사다리: 레벨2 H-* 4건 · 레벨3 A-* 3건 (게이트 비계수)
-
-## 테스트 실행 순서
-
-1. 단위(구현 뒤, 로컬): TC-HASH-001 → TC-NAT-002(cargo test) → TC-NAT-001·003 → TC-NEG-001·003 → TC-WRAP-001·TC-NEG-002 → TC-BUILD-001 → TC-MMAP-001 → TC-LOG-001 → TC-PERF-001 → TC-BUILD-002
-2. 릴리스: TC-REL-001
-3. 라이브: TC-E2E-001
+검증 레벨 사다리: 레벨2 H-* 2건 · 레벨3 A-* 2건 (게이트 비계수)
 
 ## 레벨2 휴리스틱 체크리스트 (H-*)
 
-#### H-001: 빌드 스크립트의 메시지가 다음 행동을 알려 준다
+#### H-001: ps 로캘 독립성 및 타임아웃 상한
 - 등급: MEDIUM
-- 확인: cargo 없음·네트워크 없음(크레이트 다운로드 실패)·빌드 실패 각각 로그 1줄에 원인과 "node 경로 유지" 가 적히고 exit 0, 바이너리는 바뀌지 않는다
+- 확인: 한국어 로캘 환경에서도 `LC_ALL=C` 와 1,500ms 타임아웃으로 `ps` 호출이 블로킹 없이 동작하는지 확인
 
-#### H-002: 래퍼는 어떤 실패에도 프롬프트를 깨지 않는다
-- 등급: HIGH
-- 확인: 바이너리가 segfault/exit 1/무출력이어도 래퍼 exit 0; stderr 는 `inject-context.err.log` 로 가고 1MB 상한 유지
-
-#### H-003: 문서 수치가 실측과 같다
+#### H-002: 존재하지 않는 보조 에이전트 디렉터리 무오류 건너뛰기
 - 등급: MEDIUM
-- 확인: CHANGELOG·CLAUDE.md 의 지연 수치(끝에서 끝·KNN mmap 전후)가 `.qa-artifacts/` 의 측정 파일과 같다(측정 식별 명시)
-
-#### H-004: 네이티브 클라이언트는 해시가 바뀌면 다음 세션에 다시 빌드된다
-- 등급: MEDIUM
-- 확인: 소스 한 글자를 바꿔 `SRC_HASH` 를 다시 계산하면 래퍼가 node 로 가고(옛 바이너리 미사용), 빌드 스크립트가 다시 빌드한다 — 두 단계가 같은 해시 파일을 읽는다
+- 확인: `MEMORY_BANK_AGENT_SOURCES` 에 디스크에 없는 경로가 포함되어도 `indexSession`·`syncConversations` 가 `ENOENT` 크래시 없이 다음 소스로 넘어가는지 확인
 
 ## 레벨3 적대 시나리오 (A-*)
 
-#### A-001: 적대적 데몬 응답
+#### A-001: ps 조회 실패·빈 출력 시 보수적 유지(오판 잠금 탈취 방지)
 - 등급: CRITICAL
-- 확인: 응답 줄이 (a) 1MB 넘는 한 줄 (b) JSON 아님 (c) `context` 가 문자열 아님 (d) `ledger_keys` 에 비문자열 (e) `warming` 만 반복 (f) 줄바꿈 없이 바이트만 조금씩 (g) 짝 없는 서로게이트 이스케이프 — 네이티브는 JS 와 같게 (a) 그대로 전달 (b) `daemon-error` 폴백 (c) JS `String()` 처럼 문자열화해 출력 (d) 문자열 키만 원장에 (e) 첫 warming 부터 20초 뒤 `daemon-timeout` (f) 3초 뒤 `daemon-timeout` (g) `U+FFFD` 로 같은 바이트; 어느 경우도 패닉·비정상 종료 없음(exit 0)
+- 확인: `ps` 명령이 비정상 종료되거나 빈 문자열을 반환할 때 살아 있는 다른 중계 프로세스의 잠금을 잘못 깨지 않도록 보수적으로 `alive: true` 를 유지하는지 확인
 
-#### A-002: 원장 파일명 주입
+#### A-002: relay 번들 허용 외 모듈 유입 차단
 - 등급: HIGH
-- 확인: `session_id` 가 `../../etc/x`·`a/b`·공백·3자 이하·200자 일 때 원장 파일이 index 디렉터리 밖에 생기지 않고 JS 의 `sanitizeSessionId` 와 같은 이름(또는 기록 생략)이 된다
+- 확인: `shared-identity.ts` 수정 후 `relay` 번들에 `better-sqlite3`·`@xenova/transformers`·비허용 외부 패키지가 유입되지 않음을 `test/shared-server-e2e.test.ts` 로 검증
 
-#### A-003: 래퍼 env 로 임의 실행 유도
+## 2026-12-14 로컬 기억 신뢰성 회귀시험
+
+[개선 계획](plans/2026-12-14-memory-integrity.md)의 합격 조건과 [설계 검토의 재현 사례](architecture-review-20261214/README.md)를 기준으로 한다. 이전 대시보드의 필수 검사와 차단 조건은 그대로 유지한다.
+
+### 수용 기준 매핑 (AC Coverage)
+
+- AC-003: 01 · 제외 표식이 확인된 세션을 종료하거나 다시 처리해도 문답이 추출 모델에 전달되지 않는다 → TC-NEG-003
+- AC-004: 02 · 프로젝트 A에서 공통 기억을 경유해도 개인화 답변에 B의 결정이 섞이지 않는다 → TC-NEG-004
+- AC-005: 03 · 개정한 기억은 내용 기준일과 해당 문장의 검토 상태로 같은 세션에 한 번 다시 제공한다 → TC-E2E-003
+- AC-006: 04 · 결정의 근거 시각이 명확하면 저장 순서가 달라져도 최신 결정을 유지한다 → TC-E2E-004
+- AC-007: 05 · 정상 빈 결과와 판독 실패를 구분하고 문답 수가 같은 수정본도 처리한다 → TC-E2E-005
+- AC-008: 06 · 전용 결정이 다른 프로젝트 후보 뒤에 있어도 찾고 탐색 한도 도달을 구분한다 → TC-E2E-006
+- AC-009: 07 · 백업을 반복해서 복원해도 누적 수와 이후 증가분을 보존한다 → TC-E2E-007
+- AC-010: 08 · 밑줄과 하이픈을 포함한 태그는 목록과 사실 검색에서 각각 정확히 일치한다 → TC-E2E-008
+
+### 실행 공통 조건
+
+저장소 루트에서 `npm run build`, `node scripts/check-dist-fresh.mjs`, `npx tsc --noEmit`, `npm test`를 차례로 실행한다. 각 명령의 종료 코드와 각 사례의 관찰값을 별도로 기록한다. 일부 미실행이나 증거 누락은 성공으로 집계하지 않는다.
+
+각 사례는 임시 홈과 격리된 SQLite 데이터베이스에서 진행한다. 문답, 벡터, 모델 응답은 시작 전에 합성 자료로 고정한다. 사례 안에서는 저장소와 전달 이력을 초기화하지 않는다. 서로 다른 조건은 별도의 세션이나 복제본으로 시작한다. 테스트 중 외부 요청, 사용자 데이터 접근, 예상하지 못한 예외는 모두 0건이어야 한다. 응답 형식 오류를 주입한 경우에는 예정된 오류와 재시도 상태를 함께 기록한다.
+
+이 범위는 로컬 세션·도구·복원 명령의 동작을 다룬다. 브라우저 입력·스크린샷·모달·확인창·알림·콘솔, HTTP 상태 코드, 배포 후 실행은 이 여덟 사례에 해당하지 않는다. 도구별 입력과 반환값, 모델에 실제로 전달한 문장, 저장 후 재조회 결과가 판정 근거다.
+
+### 레벨1 추가 사례
+
+#### TC-NEG-003: 이전에 색인한 문답에도 뒤늦게 추가한 제외 표식이 적용된다
+**심각도**: CRITICAL
+- 같은 문답 2건을 담은 세션 세 개를 준비한다. 첫 세션은 문답을 먼저 색인한 뒤 마지막 사용자 메시지에 지정 제외 표식을 넣는다. 둘째는 처음부터 표식을 넣고 셋째는 표식을 넣지 않은 대조군으로 둔다.
+- 세션 종료를 실행하고 저장소를 다시 열어 미처리 세션 재처리를 시도한다. 각 단계의 세션별 추출 모델 호출 수, 신규 사실 수와 다음 처리 대상을 확인한다.
+- 제외한 두 세션은 매 단계에서 호출 0회, 신규 저장 0건이며 재처리 대상으로 되살아나지 않는다. 기존 보관본은 남아 있어야 한다. 대조군에서는 추출 가능한 유효 응답을 주고 모델 호출 및 사실 저장을 확인한다. 실패 시 수집·추출 담당이 확인한다.
+
+#### TC-NEG-004: 공통 사실의 양방향 연결에서 프로젝트 범위가 유지된다
+**심각도**: CRITICAL
+- A 전용 결정과 공통 사실을 검색 상위에 둔다. 공통 사실에서 B의 첫 결정으로, B의 둘째 결정에서 공통 사실로 각각 연결한다. A 안에도 비교용 결정 하나를 연결한다.
+- A의 세션에서 `ask_avatar`를 호출한다. 첫 검색, 모델 입력, 관련 결정 반환값을 나누어 기록한다. 같은 자료로 명시적 교차 프로젝트 탐색도 요청한다.
+- A와 공통 사실은 유지하고 A의 관련 결정을 찾는다. B의 고유 문장과 식별자는 모델 입력과 관련 결정 모두에서 0건이다. 명시적 교차 탐색에서는 B를 확인할 수 있다. 실패 시 개인화 응답 담당이 확인한다.
+
+#### TC-E2E-003: 본문 변경 후 전달과 사람의 검토 상태가 함께 갱신된다
+**심각도**: HIGH
+- 1월 1일 Node 20 결정에 `verified`와 업무 태그 `runtime`을 붙인다. 같은 질문을 두 번 보내 첫 전달 1회, 재전달 0회를 확인한다.
+- 9월 1일의 Node 22 결정을 같은 사실 ID의 개정으로 통합한다. 같은 세션에서 두 번 더 질문하고 태그 검색과 검토 이력을 재조회한다.
+- 개정 직후 한 번만 Node 22가 9월 1일 기준으로 표시되고 다음 질문에서는 생략된다. 최초 작성일은 1월 1일이다. `runtime`으로 새 문장을 찾을 수 있고 `verified`로는 찾을 수 없다. 이전 검토 근거는 남는다. 새 문장을 직접 재검토하고 태그를 다시 붙인 뒤에만 해당 검토 검색으로 조회된다. 실패 시 통합·전달 담당이 확인한다.
+
+#### TC-E2E-004: 과거 결정을 늦게 저장해도 최신 결정이 남는다
+**심각도**: HIGH
+- 근거 문답의 발화 시각이 각각 3월과 9월인 npm, pnpm 결정을 준비한다. 첫 복제본에는 시간 순서대로 저장한다. 둘째에는 9월 결정을 먼저 저장하고 3월 결정을 10월에 저장한다.
+- 두 결정이 비교되도록 벡터를 고정한다. 각 복제본에서 관계 생성 후 대체 방향을 기록하고 동일한 모순 판정으로 통합한 뒤 활성 결정을 재조회한다.
+- 두 복제본에서 모두 9월 pnpm이 3월 npm을 대체하며 현재 결정은 pnpm 하나다. 발화 근거가 겹쳐 선후를 결정할 수 없는 별도 대조군에서는 저장 순서만으로 이전 결정을 비활성화하지 않는다. 실패 시 관계·통합 담당이 확인한다.
+
+#### TC-E2E-005: 정상 빈 결과와 판독 실패를 구분하고 수정본을 다시 읽는다
+**심각도**: HIGH
+- 다른 세션 세 개에 각각 문답 2건을 저장한다. 최초 응답은 차례로 `[]`, `broken`, `{"a":[],"b":[]}`로 고정한다. 재시도에는 정상 응답을 준비한다.
+- 추출 후 각 세션의 완료·재시도 상태와 저장 건수를 읽는다. 같은 입력으로 재처리를 실행해 추가 호출 수를 기록한다.
+- 첫 세션은 정상 완료이며 추가 호출 0회다. 나머지 두 세션은 최초 판독 실패 때 신규 저장 0건이며 재시도 기회가 남는다. 다음 정상 응답이 처리된 뒤에 완료된다.
+- 첫 세션에서 전체 문답 수를 2건으로 유지한 채 마지막 답변을 수정한다. 같은 ID의 본문 수정과 새 ID로 교체한 경우를 별도로 확인한다. 두 경우 모두 다음 호출에 수정한 답변이 들어가야 하며 완료된 입력을 다시 실행하면 추가 호출은 0회다. 실패 시 추출 담당이 확인한다.
+
+#### TC-E2E-006: 자동 검색의 범위와 탐색 한도를 구분한다
+**심각도**: HIGH
+- 한 언어의 색인에 프로젝트 B의 가까운 후보 60건과 그 직후에 A의 적격 결정 1건을 넣는다. A에서 같은 질의 벡터로 질문하고 `search_facts`도 실행한다.
+- 자동 제공과 명시 검색이 모두 그 결정을 반환하고 B는 0건이다. 자동 제공의 후보 조회 횟수와 언어별 최종 탐색 크기를 기록한다.
+- 대조군에서 B 후보를 자동 탐색 한도보다 많이 넣고 A의 결정을 그 뒤에 둔다. 명시 검색으로 결정의 존재를 확인한다. 자동 탐색은 예산 이내에 멈추고 불완전한 탐색임을 기록해야 한다. 비어 있는 색인의 정상 0건에는 한도 도달 표시가 없어야 한다. 실패 시 검색 담당이 확인한다.
+
+#### TC-E2E-007: 합산한 문장의 복원을 반복해도 누적 수가 줄지 않는다
+**심각도**: HIGH
+- 같은 문장의 두 행을 누적 수 3과 2로 준비한다. `sum` 방식으로 중복을 정리해 백업을 남긴다. 같은 백업을 두 번 복원하고 매번 별도 조회로 두 행의 활성 상태와 누적 수를 확인한다.
+- 남긴 행의 값은 `3 → 5 → 3 → 3`이다. 첫 복원과 재복원 모두 활성 행은 2개이며 복원된 행의 값은 2다.
+- 별도 복제본에서는 첫 복원 뒤 남긴 행에 1을 더하고 같은 백업을 다시 복원한다. 최종값이 4여야 한다. 복원 도중 실패시킨 대조군은 변경 전 상태를 유지하고 다음 정상 시도에서 한 번만 복원된다. 실패 시 복구 담당이 확인한다.
+
+#### TC-E2E-008: 태그 두 종류를 저장하고 각 조회에서 정확히 구분한다
+**심각도**: MEDIUM
+- 같은 프로젝트의 검색 가능한 서로 다른 사실 세 건에 `release_ok`, `release-ok`, `releasexok`를 각각 하나씩 붙인다. 태그 저장 후 각 사실을 다시 읽어 원문을 확인한다.
+- 같은 질의에서 `list_tags`와 `search_facts`에 첫째와 둘째 태그를 번갈아 단독 지정한다. 목록의 전체 일치와 일부 일치 조건을 각각 확인한다.
+- 각 요청의 반환 ID는 요청한 태그의 사실 1개뿐이다. 셋째 사실이 섞이지 않는다. 조회 후에도 세 행의 태그는 변경되지 않는다. 실패 시 태그 검색 담당이 확인한다.
+
+### 기억 검증의 증거 매트릭스
+
+검사에 사용할 `covers_inventory` 후보는 문답 `db_-2645e6a861`, 사실 `db_-81f7d46b73`, 변경 이력 `db_-480a11cbe9`, 관계 `db_-c09a0a31ba`, 추출 상태 `db_-488cc3f866`이다. 실행 시점의 인벤토리에서 대상 표와 ID를 다시 대조한 뒤 실제로 확인한 항목만 증거에 연결한다.
+
+| 사례 | 요청·실행 증거 | 저장·재조회 대상 |
+|---|---|---|
+| TC-NEG-003 | 종료·재처리 시 모델 입력 수 | 문답, 처리 상태, 신규 사실 |
+| TC-NEG-004 | 개인화 질문·교차 탐색 결과 | 사실과 양방향 관계 |
+| TC-E2E-003 | 세션별 실제 전달 횟수와 날짜 | 동일 ID의 내용, 검토 이력, 태그 |
+| TC-E2E-004 | 관계 방향과 통합 전후 결과 | 근거 문답, 활성 결정 |
+| TC-E2E-005 | 판독 결과와 재호출 입력 | 처리 상태와 문답 수정본 |
+| TC-E2E-006 | 자동 제공·명시 검색·한도 표시 | 언어별 색인과 사실 ID |
+| TC-E2E-007 | 동일 백업 반복 사용 | 활성 행 수와 누적 수 |
+| TC-E2E-008 | 태그별 조회 결과 | 태그와 사실 ID |
+
+#### 기억 사례를 돌리는 시험 (1.11.0)
+
+위 여덟 사례의 시험은 1.11.0 에서 속성 시험으로 옮겨졌다. 사례의 조건은 그대로다.
+
+| 사례 | 명령 |
+|---|---|
+| TC-NEG-003 | `npx vitest run test/sync.test.ts test/extraction.test.ts -t "stays out for good\|opts out"` |
+| TC-NEG-004 | `npx vitest run test/facts.test.ts -t "a session\|the answer of the avatar"` |
+| TC-E2E-003 | `npx vitest run test/inject-core.test.ts test/facts.test.ts -t "what a session has been shown\|is changed as a whole"` |
+| TC-E2E-004 | `npx vitest run test/consolidate-merge.test.ts -t "which of two facts was said later"` |
+| TC-E2E-005 | `npx vitest run test/extraction.test.ts -t "what is stored of the replies\|over its runs"` |
+| TC-E2E-006 | `npx vitest run test/inject-core.test.ts test/facts.test.ts -t "nearer facts of other projects\|finds the nearest facts"` |
+| TC-E2E-007 | `npx vitest run test/maintenance-cli.test.ts -t "facts that say the same sentence"` |
+| TC-E2E-008 | `npx vitest run test/facts.test.ts -t "the tags people give"` |
+
+## 2026-12-23 1.11.0 — 정확도, 속도, 코드 크기, 버그와 조건
+
+범위는 릴리스 1.11.0 전체(`CHANGELOG.md`)다. 모든 사례는 임시 홈과 DB 사본에서 돌린다. 실제 모델 호출과 외부 요청은 0건이어야 한다. 정확도와 속도는 한 사용자의 실제 색인 사본으로 재므로 측정 도구와 질문을 저장소에 두지 않고 집계 수치만 `docs/bench/` 에 남긴다.
+
+### 수용 기준 매핑 (AC Coverage)
+
+- AC-011: 가중치를 정할 때 쓰지 않은 질의 282건에서 첫 결과가 정답인 비율 0.600, 10위 안 0.862, MRR 0.692, 정답이 답 글에 보이는 비율 0.767 이상이다 → TC-ACC-001
+- AC-012: 1.10.0 과 번갈아 잰 중앙값이 1/100 이하인 일만 100배로 적고 느려진 일도 같은 표에 적는다 → TC-PERF-001
+- AC-013: 코드가 1.10.0 의 절반 이하다. 빈 줄과 주석을 빼면 67,750줄에서 33,875줄 이하, 넣으면 89,459줄에서 44,729줄 이하다 → TC-SIZE-001
+- AC-014: 도구 11개, 명령, 훅, 환경변수가 1.10.0 과 같은 입력에 같은 답을 한다. 다른 답은 `CHANGELOG.md` 에 적힌 것뿐이다 → TC-SAME-001
+- AC-015: 지금 코드에도 해당하는 지난 버그마다 막는 시험이 있고, 고치기 전 코드로 되돌리면 그 시험이 실패한다 → TC-BUG-001
+- AC-016: 찾은 조건마다 증명이나 반례가 있다. 반례가 나온 조건은 고쳤거나 그대로 두는 까닭이 적혀 있다 → TC-BUG-002
+- AC-017: 1.10.0 이 쓰던 DB 를 그대로 열고, 두 판이 같은 DB 를 번갈아 써도 잃는 것이 없다 → TC-UP-001
+- AC-018: 대시보드에서 누를 수 있는 것을 모두 눌러도 오류가 없고 375px 과 1440px 에서 넘치거나 잘리지 않는다 → TC-E2E-009
+- AC-019: 한 세션에서 한 말이 다른 세션에서 찾히고, 낱말로도 뜻으로도 다른 언어로도 그 줄까지 간다 → TC-E2E-010
+
+### 레벨1 사례
+
+#### TC-ACC-001: 정답이 정해진 질문으로 잰 검색 정확도
+**심각도**: CRITICAL
+- 실제 색인 사본에 `docs/bench/2026-12-22-passages.md` 의 질의 282건을 묻고 순위와 보이는 글을 정답 구절과 글자로 대조한다. 1.10.0 에도 같은 질의를 묻는다.
+- 네 값이 모두 AC-011 의 하한 이상이다. 하나라도 낮으면 실패다.
+
+#### TC-PERF-001: 두 판을 번갈아 잰 작업별 시간
+**심각도**: HIGH
+- 도구 11개 가운데 모델을 부르지 않는 10개, 훅, 동기화, 명령, 대시보드를 같은 DB 사본에서 번갈아 재고 중앙값을 견준다.
+- `docs/bench/2026-12-23-speed.md` 의 표에 빨라진 일과 느려진 일이 모두 있고, 100배라고 적은 줄의 배수는 100 이상이다.
+
+#### TC-SIZE-001: 코드 줄 수
+**심각도**: HIGH
+- `src`, `test`, `scripts`, `cli`, `hooks`, `bench`, `ui`, `native`, 루트의 코드를 두 판에서 같은 도구로 센다. `dist`, `docs`, 외부 라이브러리는 뺀다.
+- 두 값이 AC-013 의 상한 이하다.
+
+#### TC-SAME-001: 두 판에 같은 입력을 준 답의 대조
+**심각도**: CRITICAL
+- 명령과 훅, 도구 호출을 두 판에 나란히 주고 출력, 끝 코드, 남긴 파일을 견준다. `.requirements-lock.md` 의 `LOCK` 행이 모두 지금 코드에 있다.
+- 다른 답마다 `CHANGELOG.md` 에 까닭이 있다. 까닭이 없는 차이가 하나라도 있으면 실패다.
+
+#### TC-BUG-001: 되살린 버그를 시험이 잡는다
+**심각도**: CRITICAL
+- `test/mutants/` 의 변경을 하나씩 넣고 그 버그를 막는다는 시험을 돌린다. 변경을 빼면 통과하고 넣으면 실패해야 한다.
+- 전체 시험은 `npm test` 로 통과한다. 살아남은 변경은 0건이다.
+
+#### TC-BUG-002: 조건마다 결론이 있다
+**심각도**: HIGH
+- `docs/verification/invariants.md` 의 모든 줄에 결론과 방법이 있고 적힌 시험이 실제로 있다. 결론이 없는 조건은 0건이다.
+
+#### TC-UP-001: 1.10.0 의 DB 를 이어받아 함께 쓴다
+**심각도**: CRITICAL
+- 1.10.0 이 만든 DB 사본을 새 판으로 열고, 두 판이 번갈아 색인하고 사실을 저장하고 통합한다. 바퀴마다 두 판에서 문답, 사실, 벡터, 근거를 읽는다.
+- 어느 판에서도 읽지 못하는 행, 근거를 잃은 사실, 끝나지 않는 재작업이 없다.
+
+### E2E 여정
+
+#### TC-E2E-009: 대시보드의 모든 화면
+**심각도**: HIGH
+- DB 사본으로 띄운 서버에서 첫 화면(3D 그래프), 대시보드의 탭 셋(프로젝트, 검색, 프롬프트), 관계 화면, Hue OS 대화 화면을 차례로 열고 버튼, 입력 칸, 목록의 줄, 뒤로 가기를 모두 누른다. 375px 과 1440px 두 폭에서 한다.
+- 콘솔 오류, 실패한 요청, 가로 넘침이 0건이다. 화면에 나온 문장과 수가 `/api/*` 의 답, DB 의 행과 같다.
+
+#### TC-E2E-010: 한 말이 다른 세션에서 찾힌다
+**심각도**: CRITICAL
+- 실제 임베딩 모델과 임시 홈에서 세션 하나가 말을 끝낸 뒤 다른 세션이 `search` 와 `read` 를 부른다.
+- 같은 낱말, 다른 말, 다른 언어로 물어도 그 문답이 나오고 안내한 줄에 답이 있다.
+- verify: `npx vitest run test/index-journey.test.ts test/live-index.test.ts`
+
+### 레벨2 휴리스틱
+
+#### H-005: 대시보드의 키보드와 좁은 화면
+- 등급: MEDIUM
+- 확인: 1.10.0 에서 키보드로 닿던 자리가 지금도 모두 닿는다. 폭 320~1920px 에서 넘치거나 겹치거나 잘리는 자리가 없다.
+- 알려진 한계: 대시보드의 탭과 카드, 목록의 줄, 첫 화면의 메뉴는 1.10.0 부터 키보드로 닿지 않는다. 375px 에서 높이가 24px 보다 낮은 자리(첫 화면의 언어 단추, 관계 화면의 목록)도 남아 있다.
+
+### 레벨3 적대 시나리오
+
+#### A-004: 어느 순간에 끊겨도 다음 실행이 채운다
+- 등급: CRITICAL
+- 확인: 동기화, 추출, 통합을 단계마다 끊고 다음 실행 뒤에 빠진 것과 두 번 된 것이 없는지 본다(`test/sync.test.ts`, `test/extraction.test.ts`, `test/consolidate-drain.test.ts` 의 모든 끼어들기).
+
+#### A-005: 화면에 나오는 글이 코드로 읽히지 않는다
 - 등급: HIGH
-- 확인: `MEMORY_BANK_NATIVE_CLIENT` 가 디렉터리·심링크·해시 파일 없는 실행 파일을 가리킬 때 래퍼는 그것을 실행하지 않고 node 로 간다(해시 파일과 일치할 때만 실행) — 해시 파일 자체가 공격자 통제라면 바이너리도 그렇다는 점을 문서에 적는다(이 env 는 테스트용이며 사용자 계정 안의 파일만 가리킨다)
-
-## 변경 이력
-
-- 2026-11-02: Rust 전환 분석 권고 2(네이티브 씬 클라이언트)·4(mmap)로 새로 작성(이전 Memorilla 적용 plan 은 git 이력).
-
-## Delta 2026-11-02 (구현 뒤 보강)
-
-- 하네스 결함 2건을 고치고 시나리오는 그대로 유지: ① 클라이언트 실행을 `spawnSync` → 비동기 `spawn`(`runChild`) — 동기 실행은 같은 프로세스의 가짜 데몬이 답할 수 없어 TC-NAT-001~003·TC-PERF-001·TC-NEG-001·A-001·A-002 가 전부 폴백으로 끝났다(거짓 실패). ② `baseEnv` 의 환경 정리를 `extra` 적용 **앞**으로 — 뒤에 지우면 Codex 봉투 경우(TC-NAT-002 의 `USER_PROMPT`)가 두 클라이언트 모두 skipped/empty 로 끝나 비교가 공허했다.
-- TC-NAT-003 의 폴백 env 이름은 `MEMORY_BANK_INJECT_DAEMON_FAILED`(계획 D1). 구조 리팩토링(`jsval.rs`·`parse` 분리·`INDEX_DIR`)으로 `SRC_HASH` 가 `c81fdeeed2288d48` 로 재고정됐고 TC-HASH-001 은 재고정 뒤 통과.
-- 레벨3 A-001(e)(warming 만 반복하는 데몬)에서 네이티브·JS 둘 다 끝없이 기다리는 것을 찾아(322초 뒤 강제 종료) 두 클라이언트에 첫 warming 부터 절대 20초 기한을 넣었다(계획 D8). 패리티 테스트 'A-001 (e)' 추가 — TC 수는 그대로(기존 TC-NAT-001 블록의 경우 추가).
-- 2026-11-02 npm 발행 요청: AC-012·TC-REL-002 추가(타르볼 내용 테스트). 태그 트리의 dry-run 에서 `scripts/`·네이티브 소스 누락과 개발 파일 포함을 확인한 뒤의 보강.
+- 확인: 대화, 사실, 프로젝트 이름에 든 태그와 따옴표가 글자 그대로 보인다(`test/ui-pages.test.ts`).

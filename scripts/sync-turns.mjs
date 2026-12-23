@@ -3,28 +3,24 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import Database from 'better-sqlite3';
-import { grok, gemini, antigravity } from './turn-sources.mjs';
-import {
-  getArchiveDir,
-  getExcludedProjects,
-  isExcludedProject,
-  isWorkerPromptMessage,
-} from '../dist/paths.js';
-import { slugifyPath } from '../dist/project-canon.js';
-import { parseConversation } from '../dist/parser.js';
-import { normalizeCodexRollout } from '../dist/codex-parser.js';
-import { initDatabase, insertExchange } from '../dist/db.js';
-import { shouldSkipConversation } from '../dist/sync.js';
-import { getMaxMessageBytes, isOversizeExchange } from '../dist/message-size.js';
-import { initEmbeddings, generateExchangeEmbedding } from '../dist/embeddings.js';
+import { grok, gemini, antigravity } from './lib/turn-sources.mjs';
+import { getArchiveDir, getExcludedProjects, isExcludedProject } from '../dist/paths.js';
+import { normalizeCodexRollout, slugifyPath } from '../dist/codex-parser.js';
+import { parseGuarded } from '../dist/conversation-guard.js';
+import { exchangeProjectKeys } from '../dist/project-canon.js';
+import { isSessionExcluded, markSessionExcluded } from '../dist/session-exclusion.js';
+import { shouldIndexExchange } from '../dist/noise.js';
+import { indexExchanges } from '../dist/index-exchanges.js';
+import { initDatabase } from '../dist/db.js';
+import { ensureNativeAbi } from '../dist/node-abi.js';
 
+ensureNativeAbi('sync-turns');
 process.umask(0o077);
 const home = process.env.MEMORY_BANK_SOURCE_HOME || os.homedir();
 const db = initDatabase();
 db.exec('CREATE TABLE IF NOT EXISTS turn_imports (file TEXT PRIMARY KEY, stamp TEXT NOT NULL)');
 const done = db.prepare('INSERT OR REPLACE INTO turn_imports VALUES(?,?)');
 const excluded = getExcludedProjects();
-const limit = getMaxMessageBytes();
 const candidates = [];
 const previous = new Map(
   db
@@ -76,80 +72,44 @@ if (fs.existsSync(summaries)) {
 const counts = {};
 let errors = 0,
   processed = 0;
+const answeredBy = db.prepare('SELECT id, model, thinking_level AS effort FROM exchanges WHERE archive_path = ?');
+const setAnsweredBy = db.prepare('UPDATE exchanges SET model = ?, thinking_level = ? WHERE id = ?');
+/** A turn that has the same text can say another model or effort than when it was read first. Nothing is locked for none. */
+function updateAnsweredBy(dest, turns) {
+  const stored = new Map(answeredBy.all(dest).map((row) => [row.id, row]));
+  const changed = turns
+    .map(({ id, model = null, thinkingLevel = null }) => [model, thinkingLevel, id])
+    .filter(([model, effort, id]) => stored.has(id) && (stored.get(id).model !== model || stored.get(id).effort !== effort));
+  if (changed.length) db.transaction(() => changed.forEach((row) => setAnsweredBy.run(...row))).immediate();
+}
 async function index({ file, reader, agent }) {
-  if (!file.endsWith('.db') && shouldSkipConversation(file)) return;
   const data = await reader(file);
-  if (!data || !/^[a-z0-9_-]{1,128}$/i.test(data.sessionId ?? '') || !path.isAbsolute(data.cwd || ''))
-    return;
-  const project = slugifyPath(data.cwd);
-  if (isExcludedProject(project, excluded)) return;
-  const dir = path.join(getArchiveDir(), project);
-  const dest = path.join(dir, agent + '-' + data.sessionId + '.jsonl');
+  // A sub-agent is a file of its own in the archive, or it and its session would take turns in overwriting each other's.
+  const own = data?.rolloutId ?? data?.sessionId ?? '';
+  if (!/^[a-z0-9_-]{1,128}$/i.test(own) || !path.isAbsolute(data.cwd || '')) return;
+  if (exchangeProjectKeys(data.cwd).some((name) => isExcludedProject(name, excluded))) return;
+  if (isSessionExcluded(db, data.sessionId)) return;
   const text = data.jsonl ?? data.messages.join('\n') + '\n';
-  if (!text.includes('"assistant"')) return;
+  if (!text.includes('"assistant"') && !data.excluded) return;
+  const project = slugifyPath(data.cwd);
+  const dir = path.join(getArchiveDir(), project);
+  const dest = path.join(dir, agent + '-' + own + '.jsonl');
   fs.mkdirSync(dir, { recursive: true });
-  const tmp = dest + '.' + process.pid + '.tmp';
-  fs.writeFileSync(tmp, text, { flag: 'wx' });
+  const tmp = dest + '.tmp'; // the name by which the plugin's sync clears away what a killed run left
+  fs.writeFileSync(tmp, text);
   try {
-    if (shouldSkipConversation(tmp)) return;
-    const all = await parseConversation(tmp, project, dest);
-    const exchanges = all.filter(
-      (e) => !isWorkerPromptMessage(e.userMessage) && !isOversizeExchange(e, limit),
-    );
-    if (!exchanges.length) return;
-    const existing = new Map(
-      db
-        .prepare(
-          'SELECT id,timestamp,model,thinking_level,user_message,assistant_message FROM exchanges WHERE archive_path=?',
-        )
-        .all(dest)
-        .map((r) => [r.id, r]),
-    );
-    const pending = [];
-    for (const e of exchanges) {
-      e.codingAgent = agent;
-      const prev = existing.get(e.id);
-      if (
-        prev &&
-        prev.timestamp === e.timestamp &&
-        prev.user_message === e.userMessage &&
-        prev.assistant_message === e.assistantMessage
-      ) {
-        if (prev.model !== (e.model ?? null) || prev.thinking_level !== (e.thinkingLevel ?? null))
-          db.prepare('UPDATE exchanges SET model=?,thinking_level=? WHERE id=?').run(
-            e.model ?? null,
-            e.thinkingLevel ?? null,
-            e.id,
-          );
-        continue;
-      }
-      await initEmbeddings();
-      const names = e.toolCalls?.map((t) => t.toolName);
-      pending.push([
-        e,
-        await generateExchangeEmbedding(e.userMessage, e.assistantMessage, names),
-        names,
-      ]);
+    const { exchanges, excluded: isMarked } = await parseGuarded(tmp, project, dest);
+    if (isMarked || data.excluded) {
+      if (own === data.sessionId) markSessionExcluded(db, data.sessionId); // a sub-agent takes only itself out
+      return;
     }
-    if (!pending.length && fs.existsSync(dest)) return;
-    if (fs.statSync(file).size < 1) return;
-    db.transaction(() => {
-      for (const args of pending) insertExchange(db, ...args);
-      // Only supersede a streaming response on the same input line.
-      for (const e of exchanges) {
-        if (!existing.size || existing.has(e.id)) continue;
-        const old = db
-          .prepare('SELECT id FROM exchanges WHERE archive_path=? AND line_start=? AND line_end<?')
-          .all(dest, e.lineStart, e.lineEnd);
-        for (const { id } of old) {
-          db.prepare('DELETE FROM tool_calls WHERE exchange_id=?').run(id);
-          db.prepare('DELETE FROM vec_exchanges WHERE id=?').run(id);
-          db.prepare('DELETE FROM exchanges WHERE id=?').run(id);
-        }
-      }
-      fs.renameSync(tmp, dest);
-    }).immediate();
-    counts[agent] = (counts[agent] || 0) + pending.length;
+    const turns = exchanges.filter(shouldIndexExchange);
+    if (!turns.length) return;
+    // First the archive: what a killed run leaves unindexed there, the next sync of the plugin finds.
+    fs.renameSync(tmp, dest);
+    const { indexed } = await indexExchanges(db, turns, { codingAgent: agent });
+    updateAnsweredBy(dest, turns);
+    counts[agent] = (counts[agent] || 0) + indexed;
   } finally {
     fs.rmSync(tmp, { force: true });
   }

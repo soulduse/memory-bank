@@ -1,8 +1,17 @@
+import { moveConsolidationTo, pendingFacts } from './consolidate-health.js';
+import { EMBEDDING_VERSION } from './embedding-version.js';
+import { firstOrderedPair, orderFacts, raiseFactContentTime, saveStatementWindow } from './fact-chronology.js';
+import { deactivateFact, getActiveFact, getFactKorean, insertRevision, updateFact } from './fact-db.js';
+import { factsNearFact } from './fact-search.js';
+import { addFactTags, getFactTags, MAX_TAGS_PER_FACT, normalizeTag } from './fact-tags.js';
+import { factKrRejectReason, factTextRejectReason } from './fact-validity.js';
 import { callHaiku, parseJsonResponse } from './llm.js';
-// 값 사용분은 별도 import — `export … from` 은 재수출만 하고 로컬 바인딩을 만들지 않는다.
-import { LlmCallError, classifyLlmError } from './llm-error-class.js';
-import { getNewFactsSince, getAllNewFactsSince, searchSimilarFactsSameScope, updateFact, deactivateFact, insertRevision, } from './fact-db.js';
-import { factTextRejectReason } from './fact-validity.js';
+import { classifyLlmError, LlmCallError } from './llm-error-class.js';
+import { moveRelations } from './ontology-db.js';
+import { judgeAgain } from './ontology-relations.js';
+import { secretRejectReason } from './secret-scan.js';
+import { messageOf } from './text.js';
+import { putVector } from './vectors.js';
 export const CONSOLIDATION_SYSTEM_PROMPT = `Compare two facts and determine their relationship.
 
 ## Relationship types (choose one)
@@ -15,256 +24,221 @@ export const CONSOLIDATION_SYSTEM_PROMPT = `Compare two facts and determine thei
 {
   "relation": "DUPLICATE|CONTRADICTION|EVOLUTION|INDEPENDENT",
   "merged_fact": "<the final fact sentence for DUPLICATE/CONTRADICTION/EVOLUTION, written out>",
+  "merged_fact_kr": "<merged_fact in natural Korean>",
   "reason": "one-line justification"
-}`;
-const MAX_HAIKU_CALLS = 10;
-// Cross-run retries for a driver fact whose comparison CALL keeps failing before
-// it is skipped (advanced past). A short/transient outage is retried (held) until
-// it recovers — a success resets the counter — while a persistently failing fact
-// reaches MAX and is skipped so it can't wedge the cursor. This spans runs on
-// purpose: a real provider outage lasts across separate worker runs, which a
-// run-local counter cannot see.
-const MAX_CONSOLIDATION_ATTEMPTS = 3;
-// e5 passage-passage scale (measured): near-dup 0.99, paraphrase 0.97,
-// related-but-distinct ~0.91, unrelated <=0.86. 0.95 selects dup candidates.
-const SIMILARITY_THRESHOLD = 0.95;
-export function buildConsolidationPrompt(existingFact, newFact) {
-    return `Existing fact: "${existingFact}"\nNew fact: "${newFact}"`;
 }
-export { LlmCallError, EmptyLlmResponseError, classifyLlmError, isTransientLlmError } from './llm-error-class.js';
+(merged_fact_kr: the same sentence as merged_fact, in natural Korean — API/tool/framework names, file paths and commands stay in English.)`;
+/** The comparisons one run may ask the model for. */
+export const MAX_HAIKU_CALLS = 10; // configurable-ok: the established budget of a session start
+/** Runs in which the provider refuses the request about a fact before that fact is passed over. */
+export const MAX_REFUSALS = 3; // configurable-ok: the established retry contract
+const FACTS_PER_RUN = 2000; // configurable-ok: bounds the vector searches of one run
+const NEIGHBOURS = 5; // configurable-ok: the fact itself is one of them
+/** On the scale of the e5 model near-duplicates are at 0.99, paraphrases at 0.97 and other facts of the same subject at 0.91. */
+const NEAR = 0.95; // configurable-ok: calibrated on that scale
+const RELATIONS = ['DUPLICATE', 'CONTRADICTION', 'EVOLUTION', 'INDEPENDENT'];
+const COUNTED_AS = { DUPLICATE: 'merged', CONTRADICTION: 'contradictions', EVOLUTION: 'evolutions' };
+/** What can be stored of a sentence the model wrote: something to read, not a line of the prompt, and no secret from the facts it saw. */
+function usable(value, rejectReason) {
+    const text = typeof value === 'string' ? value.trim() : '';
+    if (!/[\p{L}\p{N}]/u.test(text))
+        return null;
+    const reason = rejectReason(text) ?? secretRejectReason(text);
+    if (reason)
+        console.error(`Consolidation: a sentence of the model is not used (${reason})`);
+    return reason ? null : text;
+}
+function readVerdict(response) {
+    const said = parseJsonResponse(response);
+    const relation = RELATIONS.find((r) => r === said?.relation);
+    if (!said || !relation)
+        return null;
+    const merged = usable(said.merged_fact, factTextRejectReason);
+    return {
+        relation, merged,
+        mergedKr: merged && usable(said.merged_fact_kr, factKrRejectReason),
+        reason: typeof said.reason === 'string' ? said.reason : '',
+    };
+}
+/** JSON strings: a fact with quotes or line breaks in it cannot pass for another line of the question. */
+export const buildConsolidationPrompt = (existingFact, newFact) => `Existing fact: ${JSON.stringify(existingFact)}\nNew fact: ${JSON.stringify(newFact)}`;
+async function judge({ older, newer }, run) {
+    // Letter by letter: one in other letters may be a correction ("config.ts", not "Config.ts").
+    if (older.fact === newer.fact)
+        return { relation: 'DUPLICATE', merged: null, mergedKr: null, reason: 'the same sentence' };
+    run.haikuCalls++;
+    const response = await callHaiku(CONSOLIDATION_SYSTEM_PROMPT, buildConsolidationPrompt(older.fact, newer.fact))
+        .catch((error) => { throw new LlmCallError(error); });
+    return readVerdict(response);
+}
+/** Loaded when it is needed: most runs embed nothing. */
+const embed = async (text) => (await import('./embeddings.js')).generateEmbedding(text);
 /**
- * Consolidate ONE driver fact against a same-scope neighbour (if any).
- * Shared by consolidateAllPending and the back-compat consolidateFacts wrapper.
- *
- * `called` reports whether an LLM call was actually made — the caller MUST use
- * this (not the verdict) for budget accounting, because a call that returns
- * malformed/unparseable text still consumed the budget even though its verdict
- * is 'none'. Throws only on a transient LLM failure the caller should retry.
+ * The fact with vectors of the model in use, as those of all its neighbours are: by others it would find none and be
+ * passed over. They are made here when the worker that renews them has not come to this fact yet.
  */
-async function consolidateOne(db, newFact) {
-    if (!newFact.embedding)
-        return { called: false, verdict: 'none' };
-    const embeddingArray = Array.from(newFact.embedding);
-    // SAME-SCOPE only (no cross-scope leak): project fact → its own project,
-    // global fact → global. The scope gate is inside the search, before its
-    // limit, so an in-scope match isn't starved by closer out-of-scope rows.
-    const scope = newFact.scope_type === 'global'
-        ? { type: 'global' }
-        : newFact.scope_project
-            ? { type: 'project', project: newFact.scope_project }
-            : null;
-    if (!scope)
-        return { called: false, verdict: 'none' };
-    const candidates = searchSimilarFactsSameScope(db, embeddingArray, scope, 5, SIMILARITY_THRESHOLD)
-        .filter((s) => s.fact.id !== newFact.id);
-    if (candidates.length === 0)
-        return { called: false, verdict: 'none' };
-    const closest = candidates[0];
-    // Tag ONLY the provider call's rejection as an LlmCallError. Anything after
-    // this (parseJsonResponse, applyConsolidationResult DB writes) throws as a
-    // plain error, so the drain loop can hold on an internal bug instead of
-    // treating it as a skippable "bad fact".
-    let response;
-    try {
-        response = await callHaiku(CONSOLIDATION_SYSTEM_PROMPT, buildConsolidationPrompt(closest.fact.fact, newFact.fact));
-    }
-    catch (e) {
-        throw new LlmCallError(e);
-    }
-    const result = parseJsonResponse(response);
-    // Unparseable output = the call happened (budget spent) but produced no usable
-    // verdict. Treated as a no-op ('none'), NOT an error: consolidation is a
-    // best-effort background dedup, so we advance past this comparison rather than
-    // hold the cursor. The pair is not lost — both facts stay active, and the
-    // comparison re-triggers whenever either is a driver/candidate for a future
-    // fact. This also means no single fact (a transiently non-JSON response, or a
-    // deliberately "poison" candidate) can hold the cursor and starve the backlog.
-    if (!result)
-        return { called: true, verdict: 'none' };
-    applyConsolidationResult(db, closest.fact, newFact, result);
-    return { called: true, verdict: result.relation };
+async function withCurrentVectors(db, fact) {
+    const isCurrent = db.prepare('SELECT embedding_version FROM facts WHERE id = ?').pluck().get(fact.id) === EMBEDDING_VERSION;
+    if (isCurrent && fact.embedding)
+        return fact;
+    const korean = db.prepare('SELECT fact_kr FROM facts WHERE id = ?').pluck().get(fact.id);
+    const embedding = new Float32Array(await embed(fact.fact));
+    const ofKorean = korean ? await embed(korean) : null;
+    db.transaction(() => {
+        const renewed = db.prepare('UPDATE facts SET embedding = ?, embedding_version = ? WHERE id = ? AND is_active = 1 AND fact = ? AND fact_kr IS ?')
+            .run(Buffer.from(embedding.buffer), EMBEDDING_VERSION, fact.id, fact.fact, korean).changes > 0;
+        if (renewed)
+            putVector(db, 'vec_facts', fact.id, embedding);
+        if (renewed && ofKorean)
+            putVector(db, 'vec_facts_kr', fact.id, ofKorean);
+    }).immediate();
+    return { ...fact, embedding };
 }
 /**
- * @deprecated Back-compat wrapper for the removed per-project consolidator.
- * Prefer `consolidateAllPending`. Now scope-isolated (via consolidateOne), so
- * it can no longer leak project-private text into global facts. Kept as a
- * public export so existing importers don't crash at module load.
+ * The nearest neighbour known to have been said earlier or later. Without one, the nearest that has a conversation
+ * behind it like the fact itself: whether two facts say the same can be told without knowing which came first.
  */
-export async function consolidateFacts(db, project, lastConsolidatedAt) {
-    // No initEmbeddings() — consolidation uses stored vectors + the LLM, never the
-    // local embedding model (see consolidateAllPending).
-    const newFacts = getNewFactsSince(db, project, lastConsolidatedAt);
-    let haikuCalls = 0, merged = 0, contradictions = 0, evolutions = 0;
-    for (const newFact of newFacts) {
-        if (haikuCalls >= MAX_HAIKU_CALLS)
+function pairOf(db, driver, neighbours) {
+    const ordered = firstOrderedPair(db, driver, neighbours);
+    if (ordered)
+        return ordered;
+    const wasSaid = (fact) => fact.source_exchange_ids.some((id) => !id.startsWith('memory-doc:'));
+    const other = wasSaid(driver) && neighbours.find(({ fact }) => wasSaid(fact));
+    return other ? orderFacts(db, driver, other.fact) : null;
+}
+/** The fact that stays, the one that goes, and the sentence that is left. */
+function outcome({ older, newer }, { relation, merged }) {
+    if (relation === 'CONTRADICTION')
+        return { stays: newer, goes: older, sentence: merged ?? newer.fact };
+    return { stays: older, goes: newer, sentence: relation === 'DUPLICATE' ? older.fact : merged ?? newer.fact };
+}
+/** A sentence with the vector and the Korean sentence that belong to it: those of the fact it is taken from, if it is. */
+async function wordingOf(db, sentence, from, mergedKr) {
+    const taken = sentence === from.fact;
+    const embedding = taken && from.embedding ? Array.from(from.embedding) : await embed(sentence);
+    const korean = (taken ? db.transaction(() => getFactKorean(db, from.id))() : null) ?? (mergedKr ? { text: mergedKr, vector: null } : null);
+    if (!korean)
+        return { fact: sentence, embedding, fact_kr: null };
+    return { fact: sentence, embedding, fact_kr: korean.text, embedding_kr: korean.vector ?? await embed(korean.text) };
+}
+/** Labels of a fact that is merged away. `verified` was said of its wording, so it goes along only with that. */
+function keepTags(db, stays, goes, sentence) {
+    const own = getFactTags(db, stays);
+    const more = (goes.tags ?? [])
+        .filter((tag) => normalizeTag(tag) === tag && !own.includes(tag) && (tag !== 'verified' || sentence === goes.fact))
+        .slice(0, Math.max(0, MAX_TAGS_PER_FACT - own.length));
+    if (more.length > 0)
+        addFactTags(db, stays, more);
+}
+/**
+ * Apply a verdict in one transaction. Returns null, having written nothing, when the pair is no longer the one that
+ * was judged: seconds have passed, and another process may have switched a fact off, rewritten it, or corrected the
+ * times of its conversation.
+ */
+async function apply(db, pair, verdict) {
+    const { stays, goes, sentence } = outcome(pair, verdict);
+    const wording = sentence === stays.fact ? null : await wordingOf(db, sentence, goes, verdict.mergedKr);
+    return db.transaction(() => {
+        const older = getActiveFact(db, pair.older.id);
+        const newer = getActiveFact(db, pair.newer.id);
+        if (older?.fact !== pair.older.fact || newer?.fact !== pair.newer.fact)
+            return null;
+        const order = orderFacts(db, older, newer);
+        if (order.newer.id !== newer.id || order.uncertain !== pair.uncertain)
+            return null;
+        const gone = goes.id === newer.id ? newer : older;
+        const absorbs = verdict.relation !== 'CONTRADICTION';
+        if (wording || absorbs) {
+            updateFact(db, stays.id, {
+                ...wording, reason: verdict.reason,
+                // The merge itself confirms the fact that stays, so at least 1.
+                ...(absorbs && { consolidated_count_add: Math.max(1, gone.consolidated_count ?? 1), add_source_exchange_ids: gone.source_exchange_ids }),
+            });
+        }
+        if (order.window)
+            saveStatementWindow(db, stays.id, order.window);
+        else if (!order.uncertain)
+            raiseFactContentTime(db, stays.id, newer.content_at ?? newer.created_at);
+        // Without a window it was said at some time within its sources, which are those of both facts now.
+        else if (older.statement_window)
+            db.prepare('UPDATE facts SET statement_window = NULL, content_at = NULL WHERE id = ?').run(older.id);
+        if (wording)
+            judgeAgain(db, stays.id);
+        if (absorbs) {
+            keepTags(db, stays.id, gone, sentence);
+            if (wording && sentence !== gone.fact)
+                judgeAgain(db, gone.id); // so nothing judged by its sentence goes along
+            moveRelations(db, gone.id, stays.id);
+        }
+        deactivateFact(db, gone.id);
+        // The one that stays has its own in its history already, if it was changed.
+        if (verdict.relation === 'CONTRADICTION' || (verdict.relation === 'EVOLUTION' && !wording)) {
+            insertRevision(db, { fact_id: older.id, previous_fact: older.fact, new_fact: sentence, reason: verdict.reason, source_exchange_id: null });
+        }
+        return { rewritten: wording !== null, withoutKorean: wording !== null && !wording.fact_kr && !/[\uAC00-\uD7A3]/.test(sentence) };
+    }).immediate();
+}
+/** Compare a fact with its nearest neighbour of the same scope: facts of a project are not seen, or changed, by others. */
+async function consolidateOne(db, fact, run) {
+    if (fact.scope_type !== 'global' && !fact.scope_project)
+        return;
+    const driver = await withCurrentVectors(db, fact);
+    const { results, truncated } = factsNearFact(db, driver, NEIGHBOURS, NEAR);
+    if (truncated)
+        run.cappedSearches++;
+    const pair = pairOf(db, driver, results.filter((hit) => hit.fact.id !== driver.id));
+    if (!pair)
+        return;
+    const verdict = await judge(pair, run);
+    if (!verdict || verdict.relation === 'INDEPENDENT' || (pair.uncertain && verdict.relation !== 'DUPLICATE'))
+        return;
+    const applied = await apply(db, pair, verdict);
+    if (!applied) {
+        run.changedPairs++;
+        return;
+    }
+    run[COUNTED_AS[verdict.relation]]++;
+    if (applied.rewritten)
+        run.rewrites++;
+    if (applied.withoutKorean)
+        run.rewritesWithoutKorean++;
+}
+/**
+ * Whether the run has to stop at a fact that failed. Only a request the provider refuses as such is the fact's own
+ * fault, and after a few runs the fact is passed over. An outage, a failure nobody knows and an error of this program
+ * say nothing about the fact: passing over it would turn them into facts that are never compared.
+ */
+function failureOf(db, factId, error) {
+    const kind = error instanceof LlmCallError ? classifyLlmError(error) : 'internal';
+    const refuse = db.prepare('UPDATE facts SET consolidation_attempts = consolidation_attempts + 1 WHERE id = ? RETURNING consolidation_attempts').pluck();
+    const refusals = kind === 'deterministic' ? refuse.get(factId) : 0;
+    return { factId, kind, message: messageOf(error), held: refusals < MAX_REFUSALS };
+}
+/** Compare every fact stored since the last run with its neighbours, one after the other, until the budget is spent. */
+export async function consolidateAllPending(db) {
+    const run = {
+        processed: 0, position: null, haikuCalls: 0, merged: 0, contradictions: 0, evolutions: 0, rewrites: 0, rewritesWithoutKorean: 0,
+        changedPairs: 0, cappedSearches: 0, lastError: null,
+    };
+    for (const id of pendingFacts(db, FACTS_PER_RUN)) {
+        if (run.haikuCalls >= MAX_HAIKU_CALLS)
             break;
-        const stillActive = db.prepare('SELECT 1 FROM facts WHERE id = ? AND is_active = 1').get(newFact.id);
-        if (!stillActive)
-            continue;
         try {
-            const { called, verdict } = await consolidateOne(db, newFact);
-            if (called)
-                haikuCalls++; // count the CALL, not the verdict (malformed output still spent budget)
-            if (verdict === 'DUPLICATE')
-                merged++;
-            else if (verdict === 'CONTRADICTION')
-                contradictions++;
-            else if (verdict === 'EVOLUTION')
-                evolutions++;
+            // As it is now: an earlier comparison may have switched it off or given it another sentence.
+            const fact = getActiveFact(db, id);
+            if (fact)
+                await consolidateOne(db, fact, run);
+            db.prepare('UPDATE facts SET consolidation_attempts = 0 WHERE id = ? AND consolidation_attempts > 0').run(id);
+            moveConsolidationTo(db, id);
         }
         catch (error) {
-            // A throw means callHaiku was reached and failed — that attempt still
-            // counts against the budget, otherwise a persistently-failing LLM would
-            // let this loop attempt a call for every one of N similar facts.
-            haikuCalls++;
-            console.error(`Consolidation failed for fact ${newFact.id}:`, error);
+            run.lastError = failureOf(db, id, error);
+            if (run.lastError.held)
+                break;
+            moveConsolidationTo(db, id);
         }
+        run.processed++;
+        run.position = id;
     }
-    return { processed: newFacts.length, merged, contradictions, evolutions };
-}
-/**
- * Consolidate the ENTIRE backlog in one pass: every new fact (any scope, any
- * project) processed exactly once, under a single shared Haiku budget. The
- * consolidate worker calls this once while holding the global lock, instead of
- * looping consolidateFacts per project — which reprocessed shared global facts
- * once per project (up to `MAX_HAIKU_CALLS × projectCount` calls) and, for
- * INDEPENDENT/CONTRADICTION verdicts (new fact stays active), kept re-comparing
- * the same global fact every pass.
- *
- * Each fact is compared within its own scope: a project fact against its
- * project + global (via its scope_project), a global fact against the whole
- * store (scope_project is null → no scope filter). Because a fact merged away
- * by an earlier comparison is deactivated, it neither reappears in this list
- * nor as a later candidate.
- */
-export async function consolidateAllPending(db, since) {
-    // NOTE: no initEmbeddings() here — consolidation never generates an embedding.
-    // It compares facts using their ALREADY-STORED vectors (searchSimilarFactsSameScope
-    // does a vec MATCH on the stored blob) and an LLM (callHaiku). Loading the local
-    // embedding model was a ~1s no-op on every run, wasteful because the consolidate
-    // worker is spawned on every SessionStart — most runs have an empty backlog.
-    const newFacts = getAllNewFactsSince(db, since);
-    let haikuCalls = 0;
-    let merged = 0;
-    let contradictions = 0;
-    let evolutions = 0;
-    let processed = 0;
-    // KEYSET progress cursor `(created_at, id)`: the last fact FULLY examined this
-    // run. Persisted by the caller so the next run resumes strictly after it.
-    // Because (created_at, id) is unique, we can always advance to the last
-    // examined fact without risking a skip — even when a whole timestamp group is
-    // larger than the per-run budget (the pre-keyset created_at-only cursor
-    // stalled forever in that case and starved the rest of the backlog).
-    let cursor = since;
-    for (let i = 0; i < newFacts.length; i++) {
-        const newFact = newFacts[i];
-        if (haikuCalls >= MAX_HAIKU_CALLS)
-            break; // budget wall — cursor stays at the last examined fact
-        // Re-read: an earlier comparison this run may have deactivated this fact.
-        const stillActive = db.prepare('SELECT 1 FROM facts WHERE id = ? AND is_active = 1').get(newFact.id);
-        if (stillActive) {
-            try {
-                // Same-scope isolation + budget accounting via the shared helper.
-                const { called, verdict } = await consolidateOne(db, newFact);
-                if (called)
-                    haikuCalls++; // count the CALL, not the verdict
-                if (verdict === 'DUPLICATE')
-                    merged++;
-                else if (verdict === 'CONTRADICTION')
-                    contradictions++;
-                else if (verdict === 'EVOLUTION')
-                    evolutions++;
-                // Clear any prior failure count once this fact resolves successfully
-                // (the guard keeps this a no-op write for the common zero case).
-                db.prepare('UPDATE facts SET consolidation_attempts = 0 WHERE id = ? AND consolidation_attempts > 0').run(newFact.id);
-            }
-            catch (error) {
-                haikuCalls++;
-                console.error(`Consolidation call failed for fact ${newFact.id}:`, error);
-                // A non-LLM error (parser/DB/internal bug, NOT an LlmCallError) must NEVER
-                // advance the cursor — hold so the bug surfaces instead of silently
-                // marking the fact processed and draining the backlog.
-                if (!(error instanceof LlmCallError)) {
-                    break;
-                }
-                // SKIP is reserved for a RECOGNIZED deterministic per-request rejection
-                // (400/413/422, too-long, max_tokens...) — the one case where the fact
-                // ITSELF is provably at fault. Transient (outage/auth) AND unknown both
-                // HOLD: an unrecognized provider error ("HTTP 500", "Error code: 503") is
-                // far more likely an unusual outage shape than a poison fact, so holding
-                // never drains the backlog during an outage. (Residual: a per-fact poison
-                // that never presents as a recognized deterministic error holds — but the
-                // global lock + budget mean it just stops, no flood, and the repeated
-                // fact id in the log makes it diagnosable.)
-                if (classifyLlmError(error) !== 'deterministic') {
-                    break;
-                }
-                // Deterministic per-fact rejection: ledger it and, after MAX attempts,
-                // SKIP (advance past it) so one un-processable fact can't wedge the
-                // cursor. Below MAX, hold so a mis-classified blip still gets a couple of
-                // retries. Advancing is safe: the fact stays active/searchable, it just
-                // isn't consolidated.
-                const attempts = db.prepare('UPDATE facts SET consolidation_attempts = COALESCE(consolidation_attempts, 0) + 1 WHERE id = ? RETURNING consolidation_attempts').get(newFact.id)?.consolidation_attempts ?? 0;
-                if (attempts >= MAX_CONSOLIDATION_ATTEMPTS) {
-                    console.error(`Consolidation skip fact ${newFact.id} after ${attempts} deterministic failures`);
-                    processed++;
-                    cursor = { createdAt: newFact.created_at, id: newFact.id };
-                    continue;
-                }
-                break; // hold — retry this fact next run
-            }
-        }
-        // Fully examined (including a no-op / no-candidate / no-embedding fact — none
-        // of which need reprocessing as a driver): advance the keyset cursor past it.
-        processed++;
-        cursor = { createdAt: newFact.created_at, id: newFact.id };
-    }
-    return { processed, merged, contradictions, evolutions, haikuCalls, cursor };
-}
-export function applyConsolidationResult(db, existingFact, newFact, result) {
-    // Normalize merged_fact: empty/whitespace-only is absent, and so is a copy of
-    // the prompt's example value (fact-validity.ts) — the new fact's own text is
-    // used instead, exactly as for an empty one. Logged so it stays countable.
-    let mergedFact = result.merged_fact?.trim() || null;
-    const mergedReject = mergedFact ? factTextRejectReason(mergedFact) : null;
-    if (mergedReject) {
-        console.error(`Consolidation: merged_fact rejected (${mergedReject}) for ${existingFact.id} — using the new fact's text`);
-        mergedFact = null;
-    }
-    switch (result.relation) {
-        case 'DUPLICATE':
-            updateFact(db, existingFact.id, { consolidated_count_increment: true });
-            deactivateFact(db, newFact.id);
-            break;
-        case 'CONTRADICTION':
-            deactivateFact(db, existingFact.id);
-            insertRevision(db, {
-                fact_id: existingFact.id,
-                previous_fact: existingFact.fact,
-                new_fact: mergedFact || newFact.fact,
-                reason: result.reason,
-                source_exchange_id: null,
-            });
-            if (mergedFact) {
-                updateFact(db, newFact.id, { fact: mergedFact });
-            }
-            break;
-        case 'EVOLUTION':
-            insertRevision(db, {
-                fact_id: existingFact.id,
-                previous_fact: existingFact.fact,
-                new_fact: mergedFact || newFact.fact,
-                reason: result.reason,
-                source_exchange_id: null,
-            });
-            updateFact(db, existingFact.id, {
-                fact: mergedFact || newFact.fact,
-                consolidated_count_increment: true,
-            });
-            deactivateFact(db, newFact.id);
-            break;
-        case 'INDEPENDENT':
-            // Keep both, do nothing
-            break;
-    }
+    return run;
 }

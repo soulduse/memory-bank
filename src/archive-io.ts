@@ -1,190 +1,313 @@
-import fs from 'fs';
-import path from 'path';
-import { Readable, Transform, pipeline } from 'stream';
+import fs from 'node:fs';
+import path from 'node:path';
+import { Readable, pipeline } from 'node:stream';
 import * as zlib from 'node:zlib';
+import { archiveLines, FILE_START, lineText, type ArchiveLine, type LinePosition } from './archive-lines.js';
+import { replaceFile } from './files.js';
 
 /**
- * Transparent access to archived conversation files.
- *
- * The conversation archive may be compressed out-of-band (an external job
- * rewrites `*.jsonl` → `*.jsonl.zst` to save disk). The database keeps the
- * canonical `.jsonl` paths, so every read path must resolve either variant.
- * Node >= 22.15 ships zstd support in node:zlib — no extra dependency.
+ * Reading the archived conversations. A job outside this program may compress them (`x.jsonl` becomes `x.jsonl.zst`).
+ * The database goes on saying `x.jsonl`, so whoever reads one takes either form.
  */
 
-const ZST_SUFFIX = '.zst';
+const ZST = '.zst';
+const canUnpack = typeof zlib.zstdDecompressSync === 'function'; // Node has it from 22.15 on
 
-/**
- * Cap for decompressed archive bytes — a hostile high-ratio `.zst` file
- * ("compression bomb") must not be able to exhaust process memory. Real
- * conversation files decompress to a few MB. Reads fail loudly when exceeded.
- * Override (mainly for tests): MEMORY_BANK_MAX_DECOMPRESSED_BYTES.
- */
-const DEFAULT_MAX_DECOMPRESSED_BYTES = 256 * 1024 * 1024; // 256 MiB
+export const canonicalArchiveName = (fileName: string): string => (fileName.endsWith(ZST) ? fileName.slice(0, -ZST.length) : fileName);
 
-function maxDecompressedBytes(): number {
-  const parsed = parseInt(process.env.MEMORY_BANK_MAX_DECOMPRESSED_BYTES || '', 10);
-  // Only allow tightening — raising the cap would defeat the bomb protection.
-  if (Number.isFinite(parsed) && parsed > 0 && parsed <= DEFAULT_MAX_DECOMPRESSED_BYTES) {
-    return parsed;
-  }
-  return DEFAULT_MAX_DECOMPRESSED_BYTES;
+/** Next to the conversation. Only the end of the path is changed: a folder may have ".jsonl" in its name. */
+export function summaryPathFor(archivePath: string): string {
+  const conversation = canonicalArchiveName(archivePath);
+  if (!conversation.endsWith('.jsonl')) throw new Error('Expected a JSONL conversation path');
+  return `${conversation.slice(0, -'.jsonl'.length)}-summary.txt`;
 }
 
-// Optional access: older Node runtimes don't ship zstd in node:zlib.
-const zstd: {
-  zstdDecompressSync?: (buf: Buffer, opts?: { maxOutputLength?: number }) => Buffer;
-  createZstdDecompress?: (opts?: { maxOutputLength?: number }) => import('node:stream').Transform;
-} = zlib;
+export const writeSummary = (file: string, summary: string): void => { replaceFile(file, summary); };
 
-/** Strip a trailing `.zst` so archive filenames compare in canonical form. */
-export function canonicalArchiveName(fileName: string): string {
-  return fileName.endsWith(ZST_SUFFIX) ? fileName.slice(0, -ZST_SUFFIX.length) : fileName;
+/** Undefined when there is none. In whole numbers: `fs.Stats` rounds a large inode, to that of another file maybe. */
+export const statOf = (file: string): fs.BigIntStats | undefined => fs.statSync(file, { bigint: true, throwIfNoEntry: false });
+
+/** What tells a file from every other one, and from itself before it was changed. Empty when there is none. */
+export const identityOf = (stat: fs.BigIntStats | undefined): string => (stat ? [stat.dev, stat.ino, stat.size, stat.mtimeNs, stat.ctimeNs].join(':') : '');
+
+function statOrNull(file: string): fs.BigIntStats | null {
+  try { return statOf(file) ?? null; } catch { return null; }
 }
 
 /**
- * Resolve the on-disk file for an archive path, trying both the plain and
- * `.zst`-compressed variants. When both exist the NEWER one wins (an active
- * session may have re-synced a plain copy after compression, or the
- * compressor may have refreshed the `.zst` after a stale plain copy).
- * Returns null when neither exists.
+ * The file to read for an archive path, or null when there is neither form of it: the newer one - a session may go on
+ * after its file was compressed - but never one that this Node cannot unpack while the other is there.
  */
-export function resolveArchiveFile(filePath: string): string | null {
-  const variant = filePath.endsWith(ZST_SUFFIX)
-    ? filePath.slice(0, -ZST_SUFFIX.length)
-    : filePath + ZST_SUFFIX;
-
-  const statOrNull = (p: string): fs.Stats | null => {
-    try { return fs.statSync(p); } catch { return null; }
-  };
-  const primary = statOrNull(filePath);
-  const secondary = statOrNull(variant);
-
-  if (primary && secondary) {
-    // Never pick a compressed variant this runtime cannot decompress —
-    // a readable (possibly staler) plain copy beats an unreadable newer one.
-    const winner = secondary.mtimeMs > primary.mtimeMs ? variant : filePath;
-    if (winner.endsWith(ZST_SUFFIX) && !zstd.zstdDecompressSync) {
-      return winner === filePath ? variant : filePath;
-    }
-    return winner;
-  }
-  if (primary) return filePath;
-  if (secondary) return variant;
-  return null;
+function formToRead(filePath: string): { file: string; stat: fs.BigIntStats } | null {
+  const plain = canonicalArchiveName(filePath);
+  const plainStat = statOrNull(plain);
+  const packedStat = statOrNull(plain + ZST);
+  if (packedStat && (!plainStat || (canUnpack && packedStat.mtimeNs > plainStat.mtimeNs))) return { file: plain + ZST, stat: packedStat };
+  return plainStat && { file: plain, stat: plainStat };
 }
 
-/** Whether a file name is a conversation summary, plain or compressed. */
-export function isSummaryFileName(fileName: string): boolean {
-  return canonicalArchiveName(fileName).endsWith('-summary.txt');
+export const resolveArchiveFile = (filePath: string): string | null => formToRead(filePath)?.file ?? null;
+export const archivedIdentity = (filePath: string): string => identityOf(formToRead(filePath)?.stat);
+export const statArchiveFile = (filePath: string): fs.Stats | null =>
+  fs.statSync(resolveArchiveFile(filePath) ?? filePath, { throwIfNoEntry: false }) ?? null;
+export const archiveFileExists = (filePath: string): boolean => ['', ZST].some((form) => fs.existsSync(canonicalArchiveName(filePath) + form));
+
+/** Both forms: the one that is left would be taken for the file. */
+export function removeArchiveFile(filePath: string): void {
+  for (const file of [filePath, filePath + ZST]) fs.rmSync(file, { force: true });
 }
 
-/**
- * Delete every summary, plain or compressed, under the archive's project dirs
- * (rebuild). Returns how many were removed.
- */
+/** Delete the summaries of the conversations of every project, in either form. Returns how many there were. */
 export function removeAllSummaries(archiveDir: string): number {
   let removed = 0;
-  if (!fs.existsSync(archiveDir)) return removed;
-  for (const project of fs.readdirSync(archiveDir)) {
-    const projectPath = path.join(archiveDir, project);
-    if (!fs.statSync(projectPath).isDirectory()) continue;
-    // A compressed summary left behind still counts as "has a summary", and
-    // the conversation would never be summarized again.
-    for (const name of fs.readdirSync(projectPath).filter(isSummaryFileName)) {
-      fs.unlinkSync(path.join(projectPath, name));
+  for (const project of fs.existsSync(archiveDir) ? fs.readdirSync(archiveDir) : []) {
+    const folder = path.join(archiveDir, project);
+    if (!statOrNull(folder)?.isDirectory()) continue;
+    for (const entry of fs.readdirSync(folder, { withFileTypes: true })) {
+      if (!entry.isFile() || !canonicalArchiveName(entry.name).endsWith('-summary.txt')) continue;
+      fs.unlinkSync(path.join(folder, entry.name));
       removed++;
     }
   }
   return removed;
 }
 
-/** Remove an archive file in both its plain and compressed forms (either may be absent). */
-export function removeArchiveFile(filePath: string): void {
-  fs.rmSync(filePath, { force: true });
-  fs.rmSync(filePath + ZST_SUFFIX, { force: true });
+const UNPACKED_MAX = 256 * 1024 * 1024; // configurable-ok: the setting below may only lower it
+const UNPACKED_RATIO_MAX = 100; // configurable-ok
+
+/**
+ * How much a compressed file may unpack to. A small one that fills the memory is an attack; a large one is a long
+ * session - transcripts shrink to a tenth or so - and who can plant that could plant what it unpacks to as well.
+ */
+export function unpackedLimit(packedSize = 0): number {
+  const lower = Number(process.env.MEMORY_BANK_MAX_DECOMPRESSED_BYTES || NaN);
+  return Number.isInteger(lower) && lower > 0 && lower <= UNPACKED_MAX ? lower : Math.max(UNPACKED_MAX, packedSize * UNPACKED_RATIO_MAX);
 }
 
-/** Whether an archive file exists in either plain or compressed form. */
-export function archiveFileExists(filePath: string): boolean {
-  return resolveArchiveFile(filePath) !== null;
+type ReadAt = (position: number, length: number) => Buffer;
+interface Range { start: number; end: number }
+
+/**
+ * Where the frames of a zstd file are. The decoder of some Node versions says nothing when a frame is cut off, and none
+ * goes on to the next one: so they are looked up by their headers (RFC 8878, 3.1) and unpacked one by one.
+ */
+interface Frames {
+  whole: Range[];
+  /** The frame in which the file ends: whoever wrote it was interrupted. */
+  cut?: Range;
+  /** Why this is not a whole archive. */
+  problem?: string;
+  /** What follows the last frame and does not begin another. Real archives have such ends; they are not read, but told. */
+  trailingBytes: number;
 }
 
-/** Pass-through Transform that aborts once total bytes exceed the cap. */
-function createByteLimit(maxBytes: number): Transform {
-  let total = 0;
-  return new Transform({
-    transform(chunk: Buffer, _enc, callback) {
-      total += chunk.length;
-      if (total > maxBytes) {
-        callback(new Error(`Decompressed archive exceeds ${maxBytes} byte limit`));
-        return;
-      }
-      callback(null, chunk);
-    },
+const MAGIC = [0x28, 0xb5, 0x2f, 0xfd];
+const SKIPPABLE_MAGIC = [0x50, 0x2a, 0x4d, 0x18]; // its first byte may be 0x50 to 0x5f
+const begins = (head: Buffer, magic: number[], mask = 0xff): boolean =>
+  head.length > 0 && head.every((byte, i) => (i === 0 ? byte & mask : byte) === magic[i]);
+
+/** Where the frame at `start` ends. Throws a RangeError when the file ends in one of its headers. */
+function frameEnd(read: ReadAt, start: number, skippable: boolean): number {
+  if (skippable) return start + 8 + read(start + 4, 4).readUInt32LE();
+  const descriptor = read(start + 4, 1).readUInt8();
+  const singleSegment = (descriptor >> 5) & 1;
+  const dictionaryIdBytes = [0, 1, 2, 4][descriptor & 3];
+  const contentSizeBytes = [singleSegment, 2, 4, 8][descriptor >> 6];
+  let position = start + 5 + (1 - singleSegment) + dictionaryIdBytes + contentSizeBytes;
+  for (let isLast = false; !isLast;) {
+    const block = read(position, 3).readUIntLE(0, 3);
+    const isOneByteRepeated = ((block >> 1) & 3) === 1;
+    position += 3 + (isOneByteRepeated ? 1 : block >> 3);
+    isLast = (block & 1) === 1;
+  }
+  const checksumBytes = descriptor & 4;
+  return position + checksumBytes;
+}
+
+function framesOf(size: number, read: ReadAt): Frames {
+  const frames: Frames = { whole: [], trailingBytes: 0 };
+  for (let start = 0; start < size;) {
+    const head = read(start, 4);
+    const skippable = begins(head, SKIPPABLE_MAGIC, 0xf0);
+    if (!skippable && !begins(head, MAGIC)) {
+      if (frames.whole.length > 0) frames.trailingBytes = size - start;
+      break;
+    }
+    let end = Infinity;
+    try {
+      end = frameEnd(read, start, skippable);
+    } catch (error) {
+      if (!(error instanceof RangeError)) throw error;
+    }
+    if (end > size) return { ...frames, cut: { start, end: size }, problem: `it ends inside the frame that starts at byte ${start} of ${size}` };
+    if (!skippable) frames.whole.push({ start, end });
+    start = end;
+  }
+  if (frames.whole.length === 0) frames.problem = size === 0 ? 'the file is empty' : 'it holds no zstd frame';
+  return frames;
+}
+
+/** Reads an open file at any place; what is behind its end is not there in the answer. */
+const readerOf = (fd: number): ReadAt => (position, length) => {
+  const bytes = Buffer.alloc(length);
+  return bytes.subarray(0, fs.readSync(fd, bytes, 0, length, position));
+};
+
+/** What `use` makes of some places in a file. */
+export function readAt<T>(file: string, use: (read: ReadAt, size: number) => T): T {
+  const fd = fs.openSync(file, 'r');
+  try { return use(readerOf(fd), fs.fstatSync(fd).size); } finally { fs.closeSync(fd); }
+}
+
+const incomplete = (file: string, problem: string): Error => new Error(`zstd archive is incomplete — ${problem}: ${file}`);
+const tooLarge = (): Error => new Error('Decompressed archive exceeds the byte limit');
+function mustUnpack(): void {
+  if (!canUnpack) throw new Error('Archive file is zstd-compressed but this Node runtime has no zstd support (need Node >= 22.15)');
+}
+
+/** Bytes behind the last frame of a compressed archive that no reader returns; 0 for a plain, a missing and a broken one. */
+export function archiveTrailingBytes(filePath: string): number {
+  const file = resolveArchiveFile(filePath);
+  return file?.endsWith(ZST) ? readAt(file, (read, size) => framesOf(size, read).trailingBytes) : 0;
+}
+
+/** Exactly this file as text: for a path that was checked, which the other form of the file was not (read-guard.ts). */
+export function readResolvedArchiveFile(file: string): string {
+  const bytes = fs.readFileSync(file);
+  if (!file.endsWith(ZST)) return bytes.toString('utf8');
+  mustUnpack();
+  const { whole, problem } = framesOf(bytes.length, (position, length) => bytes.subarray(position, position + length));
+  if (problem) throw incomplete(file, problem);
+  let left = unpackedLimit();
+  const parts = whole.map(({ start, end }) => {
+    const part = zlib.zstdDecompressSync(bytes.subarray(start, end), { maxOutputLength: left + 1 });
+    left -= part.length;
+    if (left < 0) throw tooLarge();
+    return part;
   });
+  return Buffer.concat(parts).toString('utf8');
 }
 
-function requireZstdSync(): (buf: Buffer) => Buffer {
-  const decompress = zstd.zstdDecompressSync;
-  if (!decompress) {
-    throw new Error(
-      'Archive file is zstd-compressed but this Node runtime has no zstd support (need Node >= 22.15)',
-    );
+/** An archive file as text, all of it in memory: for summaries. */
+export const readArchiveFile = (filePath: string): string => readResolvedArchiveFile(resolveArchiveFile(filePath) ?? filePath);
+
+/** Bytes per read. Lines are cut out of these pieces: with 64 KB ones it takes two and a half times as long. */
+const PIECE_BYTES = 1024 * 1024; // configurable-ok
+
+async function* pieces(handle: fs.promises.FileHandle, { start, end }: Range): AsyncGenerator<Buffer> {
+  for (let at = start; at < end;) {
+    const { bytesRead, buffer } = await handle.read(Buffer.allocUnsafe(Math.min(PIECE_BYTES, end - at)), { position: at });
+    if (bytesRead === 0) return;
+    at += bytesRead;
+    yield buffer.subarray(0, bytesRead);
   }
-  return (buf: Buffer) => decompress(buf, { maxOutputLength: maxDecompressedBytes() });
 }
 
-/** Read an archive file as UTF-8, transparently decompressing `.zst`. */
-export function readArchiveFile(filePath: string): string {
-  const resolved = resolveArchiveFile(filePath);
-  if (!resolved) {
-    throw Object.assign(new Error(`ENOENT: no such file, open '${filePath}'`), { code: 'ENOENT' });
+/** What a broken file still holds comes first, so that the lines before the damage can be read; then it fails. */
+async function* unpacked(handle: fs.promises.FileHandle, file: string, size: number): AsyncGenerator<Buffer> {
+  mustUnpack();
+  const { whole, cut, problem } = framesOf(size, readerOf(handle.fd));
+  let left = unpackedLimit(size);
+  for (const frame of cut ? [...whole, cut] : whole) {
+    try {
+      const chunks: AsyncIterable<Buffer> = pipeline(Readable.from(pieces(handle, frame)), zlib.createZstdDecompress(), () => {});
+      for await (const chunk of chunks) {
+        left -= chunk.length;
+        if (left < 0) throw tooLarge();
+        yield chunk;
+      }
+    } catch (error) {
+      const isEndOfCutFrame = frame === cut && left >= 0 && (error as NodeJS.ErrnoException).syscall === undefined;
+      if (!isEndOfCutFrame) throw error;
+    }
   }
-  const buf = fs.readFileSync(resolved);
-  if (resolved.endsWith(ZST_SUFFIX)) {
-    return requireZstdSync()(buf).toString('utf-8');
+  if (problem) throw incomplete(file, problem);
+}
+
+interface OpenArchive {
+  /** Of the file, as long as it can be read from any place on: a plain one. */
+  identity?: string;
+  chunks: (start: number) => AsyncGenerator<Buffer>;
+}
+
+/** Everything about an archive file is read through one descriptor: another file may take its name at any time. */
+async function* opened<T>(filePath: string, use: (archive: OpenArchive) => AsyncGenerator<T>): AsyncGenerator<T> {
+  const file = resolveArchiveFile(filePath) ?? filePath;
+  const handle = await fs.promises.open(file, 'r');
+  try {
+    const stat = await handle.stat({ bigint: true });
+    const size = Number(stat.size);
+    yield* use(!file.endsWith(ZST) ? { identity: identityOf(stat), chunks: (start) => pieces(handle, { start, end: size }) } : {
+      chunks: (start) => {
+        if (start > 0) throw new Error(`A compressed archive can only be read from its start: ${file}`);
+        return unpacked(handle, file, size);
+      },
+    });
+  } finally {
+    await handle.close();
   }
-  return buf.toString('utf-8');
+}
+
+/** The bytes of an archive file, unpacked. `start`: leave out that many - of a plain one only. */
+export const archiveChunks = (filePath: string, start = 0): AsyncGenerator<Buffer> => opened(filePath, ({ chunks }) => chunks(start));
+
+/**
+ * Where lines begin in files read before, one place per piece: the next page of a long conversation begins near
+ * itself and not at the first line of the file. By identity, so a file that has changed is another one.
+ */
+const passedLines = new Map<string, LinePosition[]>();
+const PASSED_FILES_MAX = 32; // configurable-ok
+function passedLinesOf(identity: string): LinePosition[] {
+  const passed = passedLines.get(identity) ?? [FILE_START];
+  passedLines.delete(identity);
+  passedLines.set(identity, passed);
+  if (passedLines.size > PASSED_FILES_MAX) passedLines.delete(passedLines.keys().next().value as string);
+  return passed;
+}
+
+/** The lines of an archive file from `startLine` on; a group before it may come first. */
+const linesFrom = (filePath: string, startLine: number): AsyncGenerator<ArchiveLine[]> => opened(filePath, async function* ({ identity, chunks }) {
+  const passed = identity ? passedLinesOf(identity) : [FILE_START];
+  const nearest = identity ? passed.filter(({ line }) => line <= startLine).at(-1)! : FILE_START;
+  for await (const group of archiveLines(chunks(nearest.offset), nearest)) {
+    const [{ line, offset }] = group;
+    if (offset > passed.at(-1)!.offset) passed.push({ line, offset });
+    yield group;
+  }
+});
+
+interface LinesWanted { startLine?: number; endLine?: number; lookahead?: number; maxChars?: number }
+export interface ArchiveLineRange {
+  /** The lines asked for, by the numbers the index has (archive-lines.ts). */
+  lines: Array<{ line: number; text: string }>;
+  /** Lines in the file - known only when it was read to its end. */
+  totalLines: number | null;
+  /** It ended at `maxChars`, before the last line asked for. */
+  stoppedEarly: boolean;
 }
 
 /**
- * Create a readable stream over an archive file, transparently decompressing
- * `.zst`. Suitable as input for readline.createInterface.
+ * The lines `startLine` to `endLine` and `lookahead` more. The file is left as soon as the last one is seen, so it costs
+ * what the range is long, and works for files that do not fit into the memory and for the undamaged beginning of a
+ * broken one. Any other read error rejects: a short answer is never given for a whole one. At least one line is
+ * returned, however small `maxChars` is.
  */
-export function createArchiveReadStream(filePath: string): Readable {
-  const resolved = resolveArchiveFile(filePath);
-  if (!resolved) {
-    // Match fs.createReadStream semantics: surface ENOENT to stream consumers.
-    return fs.createReadStream(filePath);
-  }
-  if (resolved.endsWith(ZST_SUFFIX)) {
-    if (zstd.createZstdDecompress) {
-      // pipeline() propagates source errors (e.g. the file being swapped by
-      // the external compressor between resolve and open) to the returned
-      // stream — bare .pipe() would leave them unhandled and crash.
-      // The byte limiter enforces the same decompression-bomb cap as the
-      // sync path (stream constructors ignore maxOutputLength).
-      const source = fs.createReadStream(resolved);
-      const decompress = zstd.createZstdDecompress();
-      const limiter = createByteLimit(maxDecompressedBytes());
-      pipeline(source, decompress, limiter, () => { /* error surfaces on the returned stream */ });
-      return limiter;
+export async function readArchiveLineRange(
+  filePath: string, { startLine = 1, endLine = Infinity, lookahead = 0, maxChars = Infinity }: LinesWanted = {},
+): Promise<ArchiveLineRange> {
+  const lines: ArchiveLineRange['lines'] = [];
+  let last = 0;
+  let chars = 0;
+  for await (const group of linesFrom(filePath, startLine)) {
+    for (const at of group) {
+      last = at.lastLine;
+      if (last < startLine) continue;
+      const text = lineText(at);
+      lines.push({ line: at.line, text });
+      chars += text.length;
+      if (last >= endLine + lookahead) return { lines, totalLines: null, stoppedEarly: false };
+      if (chars >= maxChars) return { lines, totalLines: null, stoppedEarly: true };
     }
-    // Fallback: decompress in memory (capped via maxOutputLength)
-    const content = requireZstdSync()(fs.readFileSync(resolved));
-    return Readable.from([content]);
   }
-  return fs.createReadStream(resolved);
-}
-
-/** stat() the resolved archive file (plain or compressed), null if missing. */
-export function statArchiveFile(filePath: string): fs.Stats | null {
-  const resolved = resolveArchiveFile(filePath);
-  if (!resolved) return null;
-  try {
-    return fs.statSync(resolved);
-  } catch {
-    return null;
-  }
+  return { lines, totalLines: last, stoppedEarly: false };
 }

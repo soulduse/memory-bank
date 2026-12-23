@@ -1,528 +1,310 @@
+import { esc, FACETS, Facts, isFiltering, mark, noFilter, wordsOf } from './facts.js';
+import { COLORS, Galaxy } from './galaxy.js';
+
 /**
- * app.js — Memory Bank Knowledge Galaxy 렌더 엔진
- *
- * data.json(domains/cats/facts/rel) 을 Three.js 3D galaxy 로 그린다.
- *   - 도메인 = 색상 클러스터 (fibonacci sphere 배치, fact 수 비례 크기)
- *   - fact  = THREE.Points 파티클 (도메인 색, 관계수 비례 크기, ShaderMaterial)
- *   - 관계  = 타입별 THREE.LineSegments (SUPPORTS/INFLUENCES/SUPERSEDES/CONTRADICTS 토글)
- * 인터랙션: hover(raycaster)→카드, click→우측 상세패널(관계 목록), 검색, 도메인 브라우저.
- * 레퍼런스(claude-code-site ERP galaxy)의 디자인/카메라/오버레이 패턴을 memory-bank 구조로 재구성.
+ * Knowledge Galaxy: the facts of the index as a picture, with a panel to pick from on the left and the fact that is looked
+ * at on the right. `filter` says what is picked, and refresh() shows all of the page anew from it. Elements say in data-do
+ * what a click on them does: the name of one of the ACTIONS and what it is given.
  */
-(function () {
-  'use strict';
-  const $ = (s) => document.querySelector(s);
-  const fmt = (n) => (n == null ? '–' : n.toLocaleString('en-US'));
-  const esc = (s) => String(s == null ? '' : s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
-  function mulberry32(a) {
-    return function () {
-      a |= 0; a = (a + 0x6D2B79F5) | 0;
-      let t = Math.imul(a ^ (a >>> 15), 1 | a);
-      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
-      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
-    };
+
+const $ = (selector) => document.querySelector(selector);
+const number = (count) => count.toLocaleString('en-US');
+const RESULTS_SHOWN = 150;
+const USUAL_LINES = [false, false, true, true];
+
+let facts;
+let galaxy;
+let filter = noFilter();
+let found;
+const view = { tab: 'domains', find: '', open: new Set([0, 1]), more: new Map(), fact: -1, lines: [...USUAL_LINES], hasLabels: true, hasGhosts: false };
+
+// ---- What the page shows of a filter
+
+function refresh({ fly = false } = {}) {
+  const isFiltered = isFiltering(filter);
+  found = facts.select(filter);
+  const lines = galaxy.show(found.shown, { isSearch: found.words.length > 0, hasGhosts: view.hasGhosts, isFiltered });
+  $('#stFacts').textContent = number(found.left.length);
+  $('#stFacts').classList.toggle('filtered', isFiltered);
+  $('#stFactsTotal').textContent = isFiltered ? `/ ${number(facts.rows.length)} facts` : 'facts';
+  $('#stRels').textContent = number(lines);
+  $('#searchCount').textContent = `${number(found.hits.length)}건`;
+  $('#searchCount').classList.toggle('show', found.words.length > 0);
+  $('#searchClear').classList.toggle('show', filter.query !== '');
+  $('#tabs').innerHTML = button('tab', 'onlyDomain', filter.picked.domains.size + filter.picked.cats.size === 0, '전체 도메인')
+    + facts.domains.slice(0, 8).map(({ name, hue }, i) => button('tab', `toggle domains ${i}`, filter.picked.domains.has(i), `<span class="sw" style="background:${hue}"></span>${esc(name)}`)).join('');
+  $('#activeFilters').innerHTML = isFiltered ? chips() : '';
+  document.querySelectorAll('#kindGroup .kpill').forEach((pill, i) => pill.classList.toggle('on', filter.picked.kinds.has(i)));
+  sayState('#tgConnected', filter.connected, ['OFF', 'ON']);
+  showPanel();
+  if (fly && isFiltered) galaxy.flyTo(found.left);
+  else if (fly) galaxy.goHome();
+}
+
+const button = (kind, does, isOn, html) => `<button class="${kind}${isOn ? ' on' : ''}" data-do="${does}">${html}</button>`;
+function chips() {
+  const chip = (does, label) => button('fchip-pill', does, false, `${esc(label)}<span class="x">✕</span>`);
+  return [
+    ...(filter.query.trim() ? [chip('search', `검색: "${filter.query.trim()}" (${number(found.hits.length)}건)`)] : []),
+    ...Object.entries(FACETS).flatMap(([facet, { label }]) => [...filter.picked[facet]].map((i) => chip(`toggle ${facet} ${i}`, `${label}: ${facts[facet][i].name}`))),
+    ...(filter.connected ? [chip('connected', '관계보유 Fact만')] : []),
+    '<button class="fchip-clear" data-do="clear">전체 필터 초기화</button>',
+  ].join('');
+}
+function sayState(toggle, isOn, [off, on]) {
+  $(toggle).classList.toggle('on', isOn);
+  $(`${toggle} .state`).textContent = isOn ? on : off;
+}
+
+// ---- The panel on the left
+
+const TABS = {
+  domains: { find: '목록 내 도메인 · 카테고리 빠른 찾기', hint: '행 클릭 = <b>다중 필터 토글</b> · 우측 ▶ = 카테고리 펼침 (메뉴 유지)', facets: ['domains', 'cats'], list: domainList, rail: '#railDomains' },
+  projects: { find: '목록 내 프로젝트 빠른 찾기', hint: '프로젝트 클릭 = <b>다중 필터 토글</b> (메뉴 유지)', facets: ['projects'], list: projectList, rail: '#railProjects' },
+  results: { hint: '결과 클릭 = <b>3D 위치 이동 & 우측 원문 보기</b> (↑/↓ 이동 가능)', facets: [], list: resultList, rail: '#railSearchTab' },
+};
+
+function showPanel({ fromTop = false } = {}) {
+  const tab = TABS[view.tab];
+  const picked = (facets) => facets.reduce((sum, facet) => sum + filter.picked[facet].size, 0);
+  const isOpen = document.body.classList.contains('menu-open');
+  $('#navMenu').classList.toggle('on', isOpen);
+  for (const [name, { rail, facets }] of Object.entries(TABS)) {
+    $(rail).classList.toggle('on', isOpen && name === view.tab);
+    $(`.mp-tab[data-do="tab ${name}"]`).classList.toggle('on', name === view.tab);
+    $(`.mp-tab[data-do="tab ${name}"] .badge`).textContent = facets.length === 0 ? number(found.hits.length) : picked(facets) > 0 ? `${picked(facets)}선택` : number(facts[facets[0]].length);
   }
-  const REL_COLORS = ['#4ade80', '#35e0c2', '#f5b74e', '#ff5c7f']; // SUPPORTS INFLUENCES SUPERSEDES CONTRADICTS
-  const hexToRGB = (h) => {
-    const n = parseInt(h.slice(1), 16);
-    return [(n >> 16 & 255) / 255, (n >> 8 & 255) / 255, (n & 255) / 255];
-  };
+  $('#mpSubbar').style.display = tab.find ? '' : 'none';
+  $('#mpSearch').placeholder = tab.find ?? '';
+  $('#mpSearchClear').classList.toggle('show', view.find !== '');
+  $('#mpClearSel').classList.toggle('show', picked(tab.facets) > 0);
+  $('#mpHint').innerHTML = `<span>${tab.hint}</span>`;
+  const list = $('#mpList');
+  const at = fromTop ? 0 : list.scrollTop;
+  list.innerHTML = tab.list(wordsOf(view.find).join(' '));
+  list.scrollTop = at;
+}
 
-  let DATA = null;
-  let scene, camera, renderer, controls, raycaster;
-  let factPoints = null;           // THREE.Points (전 facts)
-  let edgeLines = [];              // [THREE.LineSegments] × 4 (타입별)
-  let selEdges = null;             // 선택 fact 의 관계 하이라이트
-  let factPos = null;              // Float32Array positions
-  let domCenters = [];             // [{x,y,z,r}] 도메인 중심
-  const relOn = [false, false, true, true]; // 엣지 타입 표시 (기본 SUPERSEDES+CONTRADICTS)
-  let showLabels = true;
-  let hovered = -1;
-  const mouse = new THREE.Vector2(-2, -2);
-  const labelEls = [];             // 도메인 라벨 오버레이
-  let factRels = null;             // factIdx → [{o:otherIdx, ty, dir}]  인접 관계
-  // perf: raycast 는 마우스 이동(dirty) 또는 150ms 주기로만 (매 프레임 24k 검사 방지)
-  let rayDirty = false, lastRayAt = 0;
-  const RAY_INTERVAL_MS = 150;
-  const _labelV = new THREE.Vector3(); // updateLabels 재사용 (per-frame 할당 제거)
+/** A row to pick a domain, a category or a project by. */
+function row(facet, i, find, { classes, before = '', mark: sign = '' }) {
+  const isPicked = filter.picked[facet].has(i);
+  const { name, facts: count } = facts[facet][i];
+  return `<button class="${classes}${isPicked ? ' selected' : ''}" data-do="toggle ${facet} ${i}"><span class="mp-check">${isPicked ? '✓' : sign}</span>${before}<span class="nm">${mark(name, find ? [find] : [])}</span><span class="cnt">${number(count)}</span></button>`;
+}
+const has = (item, find) => item.name.toLowerCase().includes(find);
 
-  const GALAXY_R = 420;
+function domainList(find) {
+  return facts.domains.map((domain, i) => {
+    const matching = facts.catsOf[i].filter((cat) => has(facts.cats[cat], find));
+    const isFound = has(domain, find);
+    if (!isFound && matching.length === 0) return '';
+    const cats = isFound ? facts.catsOf[i] : matching;
+    const shown = cats.slice(0, view.more.get(i) ?? 40);
+    const isOpen = view.open.has(i) || !isFound;
+    const hasPicked = !filter.picked.domains.has(i) && facts.catsOf[i].some((cat) => filter.picked.cats.has(cat));
+    return `<div class="mp-mod${isOpen ? ' open' : ''}">
+      <div class="mp-mod-head${hasPicked ? ' has-cat-sel' : ''}">
+        ${row('domains', i, find, { classes: 'mp-dom', before: `<span class="code" style="background:${domain.hue}"></span>`, mark: hasPicked ? '•' : '' })}
+        <button class="mp-exp" data-do="expand ${i}" title="하위 카테고리 펼치기/접기 (${facts.catsOf[i].length}개)"><span class="chev">▶</span></button>
+      </div>
+      ${isOpen ? `<div class="mp-items">${shown.map((cat) => row('cats', cat, find, { classes: 'mp-item' })).join('')}
+        ${cats.length > shown.length ? `<button class="mp-more" data-do="more ${i}">+ 하위 카테고리 ${number(cats.length - shown.length)}개 더 보기</button>` : ''}</div>` : ''}
+    </div>`;
+  }).join('') || '<div class="mp-empty">일치하는 도메인·카테고리가 없습니다.</div>';
+}
 
-  fetch('data.json')
-    .then((r) => r.json())
-    .then((d) => { DATA = d; init(); })
-    .catch((e) => { $('#boot').innerHTML = '<div class="bl" style="color:#ff5c7f">로드 실패</div><div class="bs">' + esc(e.message) + '</div>'; });
+function projectList(find) {
+  return facts.projects.map((project, i) => (has(project, find) ? row('projects', i, find, { classes: 'mp-proj' }) : '')).join('') || '<div class="mp-empty">일치하는 프로젝트가 없습니다.</div>';
+}
 
-  function init() {
-    buildHeader();
-    buildScene();
-    computeLayout();
-    buildFactPoints();
-    buildEdges();
-    buildLabels();
-    buildAdjacency();
-    wireEvents();
-    updateStats();
-    buildDomainBrowser();
-    animate();
-    setTimeout(() => $('#boot').classList.add('hide'), 400);
+function resultList() {
+  const { hits, everywhere, words } = found;
+  if (words.length === 0) {
+    return `<div class="mp-empty">상단 검색창(<b>⌘K</b>)에 한글 또는 영문 키워드를 입력하세요.<br><br>예: <code>oauth</code>, <code>supabase</code>, <code>동기화</code>, <code>hook</code>, <code>vitest</code><br>
+      여러 단어를 띄어쓰면 모두 포함된 Fact를 찾습니다.</div>`;
   }
-
-  // ── 상단 도메인 탭 (상위 8) ──────────────────
-  function buildHeader() {
-    const tabs = $('#tabs');
-    DATA.domains.slice(0, 8).forEach((d, i) => {
-      const b = document.createElement('button');
-      b.className = 'tab' + (i === 0 ? ' on' : '');
-      b.innerHTML = '<span class="sw" style="background:' + d.hue + '"></span>' + esc(d.name);
-      b.onclick = () => { document.querySelectorAll('#tabs .tab').forEach((t) => t.classList.remove('on')); b.classList.add('on'); focusDomain(i); };
-      tabs.appendChild(b);
-    });
-    $('#stDomains').textContent = fmt(DATA.meta.domains);
-    $('#stCats').textContent = fmt(DATA.meta.categories);
-    $('#stFacts').textContent = fmt(DATA.meta.facts);
-    $('#stRels').textContent = fmt(DATA.meta.relations);
-    $('#ftMeta').textContent = new Date(DATA.meta.generated).toISOString().slice(0, 10) + ' · ' + fmt(DATA.meta.facts) + ' facts';
+  if (hits.length === 0 && everywhere > 0) {
+    return `<div class="mp-empty">현재 선택된 필터 안에서는 일치하는 Fact가 없습니다.<br>(전체 기억에서는 <b>${number(everywhere)}건</b> 일치)<br><br>
+      <button class="fchip-pill" data-do="searchAll">필터 해제하고 ${number(everywhere)}건 모두 보기</button></div>`;
   }
+  if (hits.length === 0) return `<div class="mp-empty">"<b>${esc(filter.query.trim())}</b>" 에 일치하는 Fact가 없습니다.<br>철자나 다른 한·영 키워드로 검색해 보세요.</div>`;
+  return `<div class="sr-count">일치 결과 <b>${number(hits.length)}</b>건${hits.length > RESULTS_SHOWN ? ` (상위 ${RESULTS_SHOWN}건 표시)` : ''}</div>${hits.slice(0, RESULTS_SHOWN).map((i) => {
+    const [domain, , text, degree, english] = facts.rows[i];
+    const names = facts.namesOf(facts.rows[i]);
+    const isInEnglish = words.some((word) => !text.toLowerCase().includes(word) && english.toLowerCase().includes(word));
+    return `<div class="sr-card${view.fact === i ? ' active' : ''}" data-do="open ${i}">
+      <div class="sr-meta"><span class="sr-dom"><i style="background:${facts.domains[domain].hue}"></i>${esc(names.domains)}</span><span class="sr-kind">${esc(names.kinds)}</span>
+        <span>${esc(names.projects)}</span>${degree > 0 ? `<span>관계 ${number(degree)}</span>` : ''}</div>
+      <div class="sr-txt">${mark(text, words)}</div>
+      ${isInEnglish ? `<div class="sr-alt">EN: ${mark(english, words)}</div>` : ''}
+      ${names.cats !== 'Uncategorized' ? `<div class="sr-cat"># ${mark(names.cats, words)}</div>` : ''}
+    </div>`;
+  }).join('')}`;
+}
 
-  // ── Three.js 씬 ─────────────────────────────
-  function buildScene() {
-    scene = new THREE.Scene();
-    scene.fog = new THREE.FogExp2(0x000000, 0.00055);
-    const st = $('#stage');
-    camera = new THREE.PerspectiveCamera(58, st.clientWidth / st.clientHeight, 1, 6000);
-    camera.position.set(0, 120, 900);
-    // perf: glow galaxy 는 전부 소프트 스프라이트라 dpr>1.25 에서 MSAA 시각 이득이 없다 —
-    // retina 백버퍼 + MSAA 동시 비용 제거. GPU 힌트도 명시.
-    const maxDpr = Math.min(devicePixelRatio, 2);
-    renderer = new THREE.WebGLRenderer({ antialias: maxDpr <= 1.25, alpha: false, powerPreference: 'high-performance' });
-    renderer.setPixelRatio(maxDpr);
-    renderer.setSize(st.clientWidth, st.clientHeight);
-    renderer.setClearColor(0x000000, 1);
-    st.appendChild(renderer.domElement);
+// ---- The fact that is looked at
 
-    controls = new THREE.OrbitControls(camera, renderer.domElement);
-    controls.enableDamping = true;
-    controls.dampingFactor = 0.08;
-    controls.rotateSpeed = 0.6;
-    controls.autoRotate = true;
-    controls.autoRotateSpeed = 0.35;
-    controls.minDistance = 60;
-    controls.maxDistance = 2600;
+function openFact(i) {
+  view.fact = i;
+  const [domain, cat, text, degree, english, , project, date, tags] = facts.rows[i];
+  const names = facts.namesOf(facts.rows[i]);
+  const { hue } = facts.domains[domain];
+  const links = facts.linksOf[i];
+  const count = (...types) => links.filter(({ type }) => types.includes(type)).length;
+  const cell = (label, types, color) => `<div class="cell"><div class="l">${label}</div><div class="v" style="color:var(--rel${color})">${count(...types)}</div></div>`;
+  const words = wordsOf(filter.query);
+  $('#rpInner').innerHTML = `
+    <div class="rp-badges">
+      <button class="rp-badge act" data-do="onlyDomain ${domain}" title="이 도메인으로 필터" style="border-color:${hue}66;color:${hue}"><i style="background:${hue}"></i>${esc(names.domains)}</button>
+      <button class="rp-badge act" data-do="onlyCat ${cat}" title="이 카테고리로 필터">${esc(names.cats)}</button>
+      <span class="rp-badge">${esc(names.kinds.toUpperCase())}</span>
+    </div>
+    <div class="rp-fact">${mark(text, words)}</div>
+    ${english ? `<div class="rp-en">${mark(english, words)}</div>` : ''}
+    <div class="rp-meta">${[['프로젝트', names.projects], ['날짜', date], ['관계', number(degree)], ['태그', tags]].filter(([, value]) => value).map(([label, value]) => `<span>${label}: ${esc(value)}</span>`).join('')}</div>
+    <div class="rp-quick">
+      <button class="rp-qbtn" data-do="onlyDomain ${domain}">이 도메인만 보기</button><button class="rp-qbtn" data-do="onlyCat ${cat}">이 카테고리만 보기</button>
+      <button class="rp-qbtn" data-do="onlyProject ${project}">이 프로젝트만 보기</button>
+    </div>
+    <div class="rp-trio">${cell('Supports', [0], 0)}${cell('Influences', [1], 1)}${cell('Super/Contra', [2, 3], 3)}</div>
+    <div class="rp-sect"><div class="sh"><span>연결된 관계 (${links.length})</span><span>클릭해 이동</span></div>
+      ${links.toSorted((a, b) => b.type - a.type).slice(0, 80).map(({ to, type, isOut }) => `<div class="rp-item" data-do="open ${to}"><span class="rt" style="background:${COLORS[type]}"></span>
+        <span class="nm">${esc(facts.rows[to][2])}</span><span class="ty">${isOut ? '→' : '←'} ${facts.relTypes[type].slice(0, 4)}</span></div>`).join('') || '<div class="rp-empty">이 Fact에 연결된 관계가 없습니다.</div>'}
+    </div>`;
+  document.body.classList.add('rpanel-open');
+  galaxy.select(i);
+  showPanel();
+}
 
-    raycaster = new THREE.Raycaster();
-    raycaster.params.Points = { threshold: 6 };
+function closeFact() {
+  view.fact = -1;
+  document.body.classList.remove('rpanel-open');
+  galaxy.select(-1);
+}
 
-    window.addEventListener('resize', () => {
-      camera.aspect = st.clientWidth / st.clientHeight; camera.updateProjectionMatrix();
-      renderer.setSize(st.clientWidth, st.clientHeight);
-    });
-    renderer.domElement.addEventListener('pointermove', (e) => {
-      const r = renderer.domElement.getBoundingClientRect();
-      mouse.x = ((e.clientX - r.left) / r.width) * 2 - 1;
-      mouse.y = -((e.clientY - r.top) / r.height) * 2 + 1;
-      rayDirty = true; // raycast 는 실제 이동 시에만 즉시
-    });
-    renderer.domElement.addEventListener('click', () => { if (hovered >= 0) openPanel(hovered); });
-    // starfield 배경
-    addStars();
-  }
+function showHover(i, { x, y }) {
+  const card = $('#hover');
+  card.classList.toggle('show', i >= 0);
+  if (i < 0) return;
+  const names = facts.namesOf(facts.rows[i]);
+  card.innerHTML = `<div class="kind"><i style="background:${facts.domains[facts.rows[i][0]].hue}"></i>${esc(names.domains)} · ${esc(names.kinds)}</div><div class="name">${esc(facts.rows[i][2])}</div>
+    ${[['카테고리', names.cats], ['프로젝트', names.projects], ['관계 수', number(facts.rows[i][3])]].map(([label, value]) => `<div class="row"><span>${label}</span><b>${esc(value)}</b></div>`).join('')}`;
+  const beside = (at, size, room) => (at + 16 + size > room - 8 ? at - 16 - size : at + 16);
+  Object.assign(card.style, { left: `${beside(x, card.offsetWidth, innerWidth)}px`, top: `${beside(y, card.offsetHeight, innerHeight)}px` });
+}
 
-  function addStars() {
-    const N = 1400, p = new Float32Array(N * 3), rng = mulberry32(7);
-    for (let i = 0; i < N; i++) {
-      const r = 2400 + rng() * 2200, th = rng() * Math.PI * 2, ph = Math.acos(rng() * 2 - 1);
-      p[i * 3] = r * Math.sin(ph) * Math.cos(th); p[i * 3 + 1] = r * Math.sin(ph) * Math.sin(th); p[i * 3 + 2] = r * Math.cos(ph);
+// ---- What can be done
+
+function only(facets, i) {
+  for (const facet of facets) filter.picked[facet].clear();
+  if (i !== undefined) filter.picked[facets.at(-1)].add(Number(i));
+  refresh({ fly: true });
+}
+const flip = (set, i) => (set.has(i) ? set.delete(i) : set.add(i));
+function setMenu(isOpen, tab = view.tab) {
+  const isOther = tab !== view.tab;
+  document.body.classList.toggle('menu-open', isOpen);
+  view.tab = tab;
+  showPanel({ fromTop: isOther });
+}
+function setLines(lines) {
+  view.lines = lines;
+  galaxy.showEdges(lines);
+  document.querySelectorAll('.reltog').forEach((toggle, type) => toggle.classList.toggle('on', lines[type]));
+}
+function setQuery(query) {
+  filter.query = query;
+  $('#searchInput').value = query;
+}
+function look(i) {
+  openFact(i);
+  galaxy.flyTo([i]);
+}
+
+const ACTIONS = {
+  toggle(facet, i) { flip(filter.picked[facet], Number(i)); refresh({ fly: true }); },
+  onlyDomain: (i) => only(['cats', 'domains'], i),
+  onlyCat(i) { view.open.add(facts.cats[i].dom); only(['domains', 'cats'], i); },
+  onlyProject: (i) => only(['projects'], i),
+  connected() { filter.connected = !filter.connected; refresh({ fly: true }); },
+  search(focus) { setQuery(''); refresh({ fly: true }); if (focus) $('#searchInput').focus(); },
+  searchAll() { filter = { ...noFilter(), query: filter.query }; refresh({ fly: true }); },
+  clear() { filter = noFilter(); setQuery(''); refresh({ fly: true }); },
+  home() { closeFact(); ACTIONS.clear(); galaxy.goHome(); },
+  menu: () => setMenu(!document.body.classList.contains('menu-open')),
+  tab: (tab) => setMenu(true, tab),
+  rail(tab) {
+    const isShown = document.body.classList.contains('menu-open') && view.tab === tab;
+    setMenu(!isShown, tab);
+    if (!isShown && tab === 'results') $('#searchInput').focus();
+  },
+  expand(i) { flip(view.open, Number(i)); showPanel(); },
+  more(i) { view.more.set(Number(i), (view.more.get(Number(i)) ?? 40) + 120); showPanel(); },
+  find() { view.find = $('#mpSearch').value = ''; showPanel({ fromTop: true }); },
+  unpick() { for (const facet of TABS[view.tab].facets) filter.picked[facet].clear(); refresh({ fly: true }); },
+  line: (type) => setLines(view.lines.with(type, !view.lines[type])),
+  lines: () => setLines(view.lines.every(Boolean) ? [...USUAL_LINES] : [true, true, true, true]),
+  labels() { view.hasLabels = !view.hasLabels; sayState('#tgLabels', view.hasLabels, ['OFF', 'ON']); $('#overlay').style.display = view.hasLabels ? '' : 'none'; },
+  ghosts() { view.hasGhosts = !view.hasGhosts; sayState('#tgGhost', view.hasGhosts, ['숨김', '흐리게']); refresh(); },
+  open: (i) => look(Number(i)),
+  close: closeFact,
+};
+
+let typing;
+function searchFor(query) {
+  clearTimeout(typing);
+  filter.query = query;
+  if (query.trim() && view.tab !== 'results') setMenu(true, 'results');
+  refresh({ fly: query.trim() !== '' });
+}
+
+function listen() {
+  document.addEventListener('click', ({ target }) => {
+    const [name, ...given] = target.closest('[data-do]')?.dataset.do.split(' ') ?? [];
+    ACTIONS[name]?.(...given);
+  });
+  $('#searchInput').addEventListener('input', ({ target }) => {
+    clearTimeout(typing);
+    $('#searchClear').classList.toggle('show', target.value !== '');
+    typing = setTimeout(() => searchFor(target.value), 180);
+  });
+  $('#searchInput').addEventListener('keydown', ({ key, target }) => {
+    if (key !== 'Enter') return;
+    searchFor(target.value);
+    if (found.hits.length > 0) look(found.hits[0]);
+  });
+  $('#mpSearch').addEventListener('input', ({ target }) => { view.find = target.value; showPanel({ fromTop: true }); });
+  addEventListener('keydown', (event) => {
+    if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'k') {
+      event.preventDefault();
+      $('#searchInput').select();
+    } else if (event.key === 'Escape' && view.fact >= 0) closeFact();
+    else if (['ArrowDown', 'ArrowUp'].includes(event.key) && view.tab === 'results' && found.hits.length > 0 && document.activeElement !== $('#mpSearch')) {
+      event.preventDefault();
+      const at = found.hits.indexOf(view.fact) + (event.key === 'ArrowDown' ? 1 : -1);
+      look(found.hits[Math.min(found.hits.length - 1, Math.max(0, at))]);
+      $('.sr-card.active')?.scrollIntoView({ block: 'nearest' });
     }
-    const g = new THREE.BufferGeometry(); g.setAttribute('position', new THREE.BufferAttribute(p, 3));
-    scene.add(new THREE.Points(g, new THREE.PointsMaterial({ color: 0x5b6472, size: 1.4, sizeAttenuation: false, transparent: true, opacity: 0.5 })));
-  }
+  });
+  const tip = $('#railTip');
+  document.querySelectorAll('#rail [data-tip]').forEach((icon) => {
+    icon.addEventListener('mouseenter', () => { tip.textContent = icon.dataset.tip; tip.style.top = `${icon.getBoundingClientRect().top}px`; tip.classList.add('show'); });
+    icon.addEventListener('mouseleave', () => tip.classList.remove('show'));
+  });
+}
 
-  // ── 레이아웃: 도메인 중심(fibonacci sphere) + fact 클라우드 ──
-  function computeLayout() {
-    const D = DATA.domains.length, rng = mulberry32(42);
-    const maxF = DATA.domains[0].facts || 1;
-    // 도메인 중심 — fibonacci sphere
-    const golden = Math.PI * (3 - Math.sqrt(5));
-    for (let i = 0; i < D; i++) {
-      const y = 1 - (i / Math.max(1, D - 1)) * 2;
-      const rad = Math.sqrt(Math.max(0, 1 - y * y));
-      const th = golden * i;
-      const scale = GALAXY_R * (0.62 + 0.5 * (DATA.domains[i].facts / maxF));
-      domCenters.push({
-        x: Math.cos(th) * rad * scale,
-        y: y * scale * 0.82,
-        z: Math.sin(th) * rad * scale,
-        r: 34 + 66 * Math.sqrt(DATA.domains[i].facts / maxF), // 클라우드 반경
-      });
-    }
-    // 카테고리별 각오프셋(서브클러스터) — 같은 카테고리 fact 를 뭉치게
-    const catOff = new Map();
-    const F = DATA.facts.length;
-    factPos = new Float32Array(F * 3);
-    for (let i = 0; i < F; i++) {
-      const f = DATA.facts[i], dc = domCenters[f[0]] || domCenters[0], cat = f[1];
-      let off = catOff.get(cat);
-      if (!off) {
-        const a = rng() * Math.PI * 2, b = rng() * Math.PI, m = dc.r * 0.5;
-        off = [Math.cos(a) * Math.sin(b) * m, Math.cos(b) * m, Math.sin(a) * Math.sin(b) * m];
-        catOff.set(cat, off);
-      }
-      // 카테고리 중심 + 가우시안 산포
-      const g1 = (rng() + rng() + rng() - 1.5) * dc.r * 0.42;
-      const g2 = (rng() + rng() + rng() - 1.5) * dc.r * 0.42;
-      const g3 = (rng() + rng() + rng() - 1.5) * dc.r * 0.42;
-      factPos[i * 3] = dc.x + off[0] + g1;
-      factPos[i * 3 + 1] = dc.y + off[1] + g2;
-      factPos[i * 3 + 2] = dc.z + off[2] + g3;
-    }
-  }
-
-  // ── fact 파티클 (ShaderMaterial: per-point 색/크기, 원형 스프라이트) ──
-  function buildFactPoints() {
-    const F = DATA.facts.length;
-    const col = new Float32Array(F * 3), size = new Float32Array(F);
-    const domRGB = DATA.domains.map((d) => hexToRGB(d.hue));
-    let maxDeg = 1; for (let i = 0; i < F; i++) maxDeg = Math.max(maxDeg, DATA.facts[i][3]);
-    for (let i = 0; i < F; i++) {
-      const f = DATA.facts[i], c = domRGB[f[0]] || [0.6, 0.6, 0.6];
-      col[i * 3] = c[0]; col[i * 3 + 1] = c[1]; col[i * 3 + 2] = c[2];
-      size[i] = 3.2 + 7.5 * Math.sqrt(f[3] / maxDeg); // 관계 많을수록 큼
-    }
-    const g = new THREE.BufferGeometry();
-    g.setAttribute('position', new THREE.BufferAttribute(factPos, 3));
-    g.setAttribute('color', new THREE.BufferAttribute(col, 3));
-    g.setAttribute('size', new THREE.BufferAttribute(size, 1));
-    const mat = new THREE.ShaderMaterial({
-      uniforms: { uScale: { value: renderer.getSize(new THREE.Vector2()).height * 0.5 } },
-      vertexShader: `
-        attribute float size; attribute vec3 color; varying vec3 vColor; uniform float uScale;
-        void main(){ vColor=color; vec4 mv=modelViewMatrix*vec4(position,1.0);
-          // 상한 26px: 줌인 시 스프라이트 fill-rate 폭발(버벅임 주범) 차단
-          gl_PointSize=min(size*(uScale/-mv.z), 26.0); gl_Position=projectionMatrix*mv; }`,
-      fragmentShader: `
-        varying vec3 vColor;
-        void main(){ vec2 uv=gl_PointCoord-0.5; float d=length(uv);
-          if(d>0.5) discard; float a=smoothstep(0.5,0.12,d);
-          float core=smoothstep(0.34,0.0,d)*0.6;
-          gl_FragColor=vec4(vColor+core, a); }`,
-      transparent: true, depthWrite: false, blending: THREE.AdditiveBlending,
-    });
-    factPoints = new THREE.Points(g, mat);
-    factPoints.frustumCulled = false;
-    scene.add(factPoints);
-  }
-
-  // ── 관계 엣지 (타입별 LineSegments) ──────────
-  function buildEdges() {
-    const buckets = [[], [], [], []];
-    for (const [s, t, ty] of DATA.rel) buckets[ty].push(s, t);
-    buckets.forEach((idxs, ty) => {
-      const pos = new Float32Array(idxs.length * 3);
-      for (let k = 0; k < idxs.length; k++) {
-        const fi = idxs[k];
-        pos[k * 3] = factPos[fi * 3]; pos[k * 3 + 1] = factPos[fi * 3 + 1]; pos[k * 3 + 2] = factPos[fi * 3 + 2];
-      }
-      const g = new THREE.BufferGeometry();
-      g.setAttribute('position', new THREE.BufferAttribute(pos, 3));
-      const line = new THREE.LineSegments(g, new THREE.LineBasicMaterial({
-        color: new THREE.Color(REL_COLORS[ty]),
-        transparent: true, opacity: ty >= 2 ? 0.26 : 0.13, depthWrite: false, blending: THREE.AdditiveBlending,
-      }));
-      line.frustumCulled = false;
-      line.visible = relOn[ty];
-      edgeLines.push(line); scene.add(line);
-    });
-  }
-
-  // ── 인접 관계 인덱스 (패널/하이라이트용) ──────
-  function buildAdjacency() {
-    const F = DATA.facts.length;
-    factRels = Array.from({ length: F }, () => []);
-    for (const [s, t, ty] of DATA.rel) {
-      factRels[s].push({ o: t, ty, dir: 'out' });
-      factRels[t].push({ o: s, ty, dir: 'in' });
-    }
-  }
-
-  // ── 도메인 라벨 오버레이 (상위 16) ───────────
-  function buildLabels() {
-    const ov = $('#overlay');
-    DATA.domains.slice(0, 16).forEach((d, i) => {
-      const el = document.createElement('div');
-      el.className = 'clabel';
-      el.style.fontSize = (12 + 7 * Math.sqrt(d.facts / DATA.domains[0].facts)) + 'px';
-      el.style.color = d.hue;
-      el.style.textShadow = '0 0 20px ' + d.hue + '66, 0 0 46px ' + d.hue + '33';
-      el.innerHTML = esc(d.name) + '<span class="cnt">' + fmt(d.facts) + ' facts</span>';
-      ov.appendChild(el);
-      labelEls.push({ el, i });
-    });
-  }
-
-  // ── 이벤트 배선 ─────────────────────────────
-  function wireEvents() {
-    $('#railHome').onclick = () => resetView();
-    $('#railDomains').onclick = () => toggleMenu();
-    $('#navMenu').onclick = () => toggleMenu();
-    $('#mpClose').onclick = () => toggleMenu(false);
-    $('#railRel').onclick = () => { relOn.forEach((_, i) => setRel(i, true)); };
-    $('#rpClose').onclick = () => closePanel();
-    $('#dimmer').onclick = () => closePanel();
-    $('#tgLabels').onclick = (e) => {
-      showLabels = !showLabels; e.currentTarget.classList.toggle('on', showLabels);
-      e.currentTarget.querySelector('.state').textContent = showLabels ? 'ON' : 'OFF';
-      $('#overlay').style.display = showLabels ? '' : 'none';
-    };
-    $('#tgLabels').classList.add('on');
-    document.querySelectorAll('.reltog').forEach((t) => {
-      const ty = +t.dataset.ty;
-      t.onclick = () => setRel(ty, !relOn[ty]);
-    });
-    $('#vtGalaxy').onclick = () => setView('galaxy');
-    $('#vtClusters').onclick = () => setView('clusters');
-    // rail tooltip
-    document.querySelectorAll('#rail [data-tip]').forEach((b) => {
-      b.addEventListener('mouseenter', () => {
-        const tip = $('#railTip'); tip.textContent = b.dataset.tip;
-        tip.style.top = b.getBoundingClientRect().top + 'px'; tip.classList.add('show');
-      });
-      b.addEventListener('mouseleave', () => $('#railTip').classList.remove('show'));
-    });
-    // 검색 (perf: 키스트로크마다 24k 스캔 방지 — 300ms 디바운스 + 최소 2자)
-    let searchT = null;
-    $('#searchInput').addEventListener('input', (e) => {
-      clearTimeout(searchT);
-      const q = e.target.value;
-      if (q.trim().length < 2) return;
-      searchT = setTimeout(() => runSearch(q), 300);
-    });
-    $('#mpSearch').addEventListener('input', () => renderDomainList($('#mpSearch').value));
-    window.addEventListener('keydown', (e) => {
-      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') { e.preventDefault(); $('#searchInput').focus(); }
-      if (e.key === 'Escape') { closePanel(); toggleMenu(false); }
-    });
-  }
-
-  function setRel(ty, on) {
-    relOn[ty] = on;
-    edgeLines[ty].visible = on;
-    document.querySelector('.reltog[data-ty="' + ty + '"]').classList.toggle('on', on);
-  }
-  function setView(v) {
-    $('#vtGalaxy').classList.toggle('on', v === 'galaxy');
-    $('#vtClusters').classList.toggle('on', v === 'clusters');
-    // clusters: 엣지 숨김 + 라벨만 강조 / galaxy: 기본
-    if (v === 'clusters') { edgeLines.forEach((l) => (l.visible = false)); }
-    else { edgeLines.forEach((l, i) => (l.visible = relOn[i])); }
-  }
-  function resetView() {
-    clearSelEdges();
-    camera.position.set(0, 120, 900); controls.target.set(0, 0, 0); controls.autoRotate = true;
-  }
-
-  // ── hover / raycast ─────────────────────────
-  function updateHover(now) {
-    if (!factPoints) return;
-    // 마우스가 움직였거나(즉시) 150ms 주기(자동회전 보정)에만 24k 검사 실행
-    if (!rayDirty && now - lastRayAt < RAY_INTERVAL_MS) return;
-    const moved = rayDirty;
-    rayDirty = false; lastRayAt = now;
-    raycaster.setFromCamera(mouse, camera);
-    const hit = raycaster.intersectObject(factPoints, false)[0];
-    const idx = hit ? hit.index : -1;
-    if (idx === hovered) { if (idx >= 0 && moved) positionHover(); return; }
-    hovered = idx;
-    const hc = $('#hover');
-    if (idx < 0) { hc.classList.remove('show'); renderer.domElement.style.cursor = ''; return; }
-    renderer.domElement.style.cursor = 'pointer';
-    const f = DATA.facts[idx], dom = DATA.domains[f[0]], cat = DATA.cats[f[1]];
-    hc.innerHTML =
-      '<div class="kind"><i style="background:' + dom.hue + '"></i>' + esc(dom.name) + '</div>' +
-      '<div class="name">' + esc(f[2]) + '</div>' +
-      '<div class="row"><span>카테고리</span><b>' + esc(cat ? cat.name : '–') + '</b></div>' +
-      '<div class="row"><span>관계 수</span><b>' + fmt(f[3]) + '</b></div>';
-    hc.classList.add('show'); positionHover();
-  }
-  function positionHover() {
-    const hc = $('#hover'), r = renderer.domElement.getBoundingClientRect();
-    let x = ((mouse.x + 1) / 2) * r.width + r.left + 16;
-    let y = ((1 - mouse.y) / 2) * r.height + r.top + 16;
-    if (x + hc.offsetWidth > innerWidth - 8) x -= hc.offsetWidth + 32;
-    if (y + hc.offsetHeight > innerHeight - 8) y -= hc.offsetHeight + 32;
-    hc.style.left = x + 'px'; hc.style.top = y + 'px';
-  }
-
-  // ── 우측 상세 패널 ──────────────────────────
-  function openPanel(idx) {
-    controls.autoRotate = false;
-    const f = DATA.facts[idx], dom = DATA.domains[f[0]], cat = DATA.cats[f[1]];
-    const rels = factRels[idx] || [];
-    const byType = [0, 0, 0, 0]; rels.forEach((r) => byType[r.ty]++);
-    const TNAME = DATA.relTypes;
-    let html =
-      '<div class="rp-badges"><span class="rp-badge hi" style="border-color:' + dom.hue + '66;color:' + dom.hue + '"><i style="background:' + dom.hue + '"></i>' + esc(dom.name) + '</span>' +
-      '<span class="rp-badge">' + esc(cat ? cat.name : 'Uncategorized') + '</span></div>' +
-      '<div class="rp-fact">' + esc(f[2]) + '</div>' +
-      '<div class="rp-meta"><span>관계 ' + fmt(f[3]) + '</span><span>domain #' + (f[0] + 1) + '</span></div>' +
-      '<div class="rp-trio">' +
-      '<div class="cell"><div class="l">Supports</div><div class="v" style="color:var(--rel0)">' + byType[0] + '</div></div>' +
-      '<div class="cell"><div class="l">Influences</div><div class="v" style="color:var(--rel1)">' + byType[1] + '</div></div>' +
-      '<div class="cell"><div class="l">Super/Contra</div><div class="v" style="color:var(--rel3)">' + (byType[2] + byType[3]) + '</div></div>' +
-      '</div>';
-    // 관계 목록 (타입 순: CONTRADICTS > SUPERSEDES > INFLUENCES > SUPPORTS, 최대 60)
-    const order = [3, 2, 1, 0];
-    const sorted = rels.slice().sort((a, b) => order.indexOf(a.ty) - order.indexOf(b.ty)).slice(0, 60);
-    html += '<div class="rp-sect"><div class="sh"><span>관계 (' + rels.length + ')</span><span>연결된 fact</span></div>';
-    if (!sorted.length) html += '<div class="rp-empty">이 fact 에 연결된 관계가 없습니다.</div>';
-    for (const r of sorted) {
-      const of = DATA.facts[r.o];
-      html += '<div class="rp-item" data-go="' + r.o + '">' +
-        '<span class="rt" style="background:' + REL_COLORS[r.ty] + '"></span>' +
-        '<span class="nm">' + esc(of[2]) + '</span>' +
-        '<span class="ty">' + (r.dir === 'out' ? '→' : '←') + ' ' + TNAME[r.ty].slice(0, 4) + '</span></div>';
-    }
-    html += '</div>';
-    $('#rpInner').innerHTML = html;
-    $('#rpInner').querySelectorAll('.rp-item').forEach((el) => (el.onclick = () => { flyTo(+el.dataset.go); openPanel(+el.dataset.go); }));
-    $('#rpanel').classList.add('show'); $('#dimmer').classList.add('show');
-    highlightSelEdges(idx);
-    flyTo(idx);
-  }
-  function closePanel() {
-    $('#rpanel').classList.remove('show'); $('#dimmer').classList.remove('show');
-    clearSelEdges();
-    if ($('#hover') && hovered < 0) controls.autoRotate = true;
-  }
-  function clearSelEdges() { if (selEdges) { scene.remove(selEdges); selEdges.geometry.dispose(); selEdges.material.dispose(); selEdges = null; } }
-  function highlightSelEdges(idx) {
-    clearSelEdges();
-    const rels = factRels[idx] || []; if (!rels.length) return;
-    const pos = new Float32Array(rels.length * 6), col = new Float32Array(rels.length * 6);
-    rels.forEach((r, k) => {
-      const c = hexToRGB(REL_COLORS[r.ty]);
-      pos.set([factPos[idx * 3], factPos[idx * 3 + 1], factPos[idx * 3 + 2], factPos[r.o * 3], factPos[r.o * 3 + 1], factPos[r.o * 3 + 2]], k * 6);
-      col.set([c[0], c[1], c[2], c[0], c[1], c[2]], k * 6);
-    });
-    const g = new THREE.BufferGeometry();
-    g.setAttribute('position', new THREE.BufferAttribute(pos, 3));
-    g.setAttribute('color', new THREE.BufferAttribute(col, 3));
-    selEdges = new THREE.LineSegments(g, new THREE.LineBasicMaterial({ vertexColors: true, transparent: true, opacity: 0.9, depthWrite: false, blending: THREE.AdditiveBlending }));
-    selEdges.frustumCulled = false; scene.add(selEdges);
-  }
-  function flyTo(idx) {
-    const tx = factPos[idx * 3], ty = factPos[idx * 3 + 1], tz = factPos[idx * 3 + 2];
-    controls.autoRotate = false;
-    animateCam({ x: tx, y: ty, z: tz }, 180);
-  }
-  let camAnim = null;
-  function animateCam(target, dist) {
-    const dir = new THREE.Vector3().subVectors(camera.position, controls.target).normalize();
-    const toPos = new THREE.Vector3(target.x, target.y, target.z).add(dir.multiplyScalar(dist));
-    camAnim = { fromT: controls.target.clone(), toT: new THREE.Vector3(target.x, target.y, target.z), fromP: camera.position.clone(), toP: toPos, t: 0 };
-  }
-
-  // ── 도메인 → 카테고리 브라우저 ───────────────
-  function buildDomainBrowser() {
-    $('#mpTotal').textContent = fmt(DATA.domains.length);
-    $('#mpFacts').textContent = fmt(DATA.meta.facts);
-    // 도메인별 카테고리 목록 사전 계산
-    DATA._catsByDom = Array.from({ length: DATA.domains.length }, () => []);
-    DATA.cats.forEach((c, i) => { if (DATA._catsByDom[c.dom]) DATA._catsByDom[c.dom].push(i); });
-    DATA._catsByDom.forEach((arr) => arr.sort((a, b) => DATA.cats[b].facts - DATA.cats[a].facts));
-    renderDomainList('');
-  }
-  function renderDomainList(q) {
-    q = (q || '').trim().toLowerCase();
-    const list = $('#mpList'); let html = '';
-    DATA.domains.forEach((d, di) => {
-      const catIdxs = DATA._catsByDom[di] || [];
-      const matchDom = d.name.toLowerCase().includes(q);
-      const matchCats = q ? catIdxs.filter((ci) => DATA.cats[ci].name.toLowerCase().includes(q)) : catIdxs.slice(0, 40);
-      if (q && !matchDom && !matchCats.length) return;
-      const shownCats = matchDom && !q ? catIdxs.slice(0, 40) : (q ? matchCats.slice(0, 40) : catIdxs.slice(0, 40));
-      html += '<div class="mp-mod' + (q ? ' open' : '') + '">' +
-        '<div class="mp-mod-head"><span class="code" style="background:' + d.hue + '"></span>' +
-        '<span class="nm">' + esc(d.name) + '</span><span class="cnt">' + fmt(d.facts) + '</span>' +
-        '<span class="chev">▶</span></div>' +
-        '<div class="mp-items">';
-      for (const ci of shownCats) {
-        const c = DATA.cats[ci];
-        html += '<div class="mp-item" data-dom="' + di + '"><span class="dot"></span><span style="flex:1">' + esc(c.name) + '</span><span class="cnt">' + fmt(c.facts) + '</span></div>';
-      }
-      html += '</div></div>';
-    });
-    list.innerHTML = html || '<div class="mp-empty">검색 결과 없음</div>';
-    list.querySelectorAll('.mp-mod-head').forEach((h) => (h.onclick = () => h.parentElement.classList.toggle('open')));
-    list.querySelectorAll('.mp-item').forEach((it) => (it.onclick = () => { focusDomain(+it.dataset.dom); toggleMenu(false); }));
-  }
-  function toggleMenu(force) {
-    const p = $('#menuPanel'); const show = force === undefined ? !p.classList.contains('show') : force;
-    p.classList.toggle('show', show);
-  }
-
-  // ── 검색 / 포커스 ──────────────────────────
-  function runSearch(q) {
-    q = (q || '').trim().toLowerCase(); if (!q) return;
-    let best = -1;
-    for (let i = 0; i < DATA.facts.length; i++) { if (DATA.facts[i][2].toLowerCase().includes(q)) { best = i; break; } }
-    if (best >= 0) { flyTo(best); openPanel(best); }
-  }
-  function focusDomain(di) {
-    const c = domCenters[di]; if (!c) return;
-    closePanel();
-    controls.autoRotate = false;
-    animateCam({ x: c.x, y: c.y, z: c.z }, c.r * 3.2 + 160);
-  }
-
-  function updateStats() { /* stats 는 buildHeader 에서 채움 */ }
-
-  // ── 라벨 위치 갱신 (3D→2D 투영) ──────────────
-  // perf: 대형 blur text-shadow 라벨을 left/top 으로 옮기면 매 프레임 repaint —
-  // transform(translate3d)은 compositor 전용이라 블러 래스터가 레이어 텍스처로 캐시된다.
-  function updateLabels() {
-    if (!showLabels) return;
-    const w = renderer.domElement.clientWidth, h = renderer.domElement.clientHeight;
-    for (const { el, i } of labelEls) {
-      const c = domCenters[i];
-      _labelV.set(c.x, c.y + c.r * 0.9, c.z).project(camera);
-      if (_labelV.z > 1) { el.style.display = 'none'; continue; }
-      el.style.display = '';
-      const x = (_labelV.x + 1) / 2 * w, y = (1 - _labelV.y) / 2 * h;
-      el.style.transform = 'translate3d(' + x.toFixed(1) + 'px,' + y.toFixed(1) + 'px,0) translate(-50%,-50%)';
-      el.style.opacity = Math.max(0.15, 1 - Math.max(0, (_labelV.z - 0.9)) * 8).toFixed(3);
-    }
-  }
-
-  // ── 렌더 루프 (+ eco-mode: 느린 기기에서 pixelRatio 단계 강등, nagix 패턴) ──
-  let _ecoPrev = 0, _ecoAcc = 0, _ecoN = 0, _ecoDpr = 0;
-  function animate() {
-    requestAnimationFrame(animate);
-    const now = performance.now();
-    if (camAnim) {
-      camAnim.t = Math.min(1, camAnim.t + 0.045); const e = 1 - Math.pow(1 - camAnim.t, 3);
-      controls.target.lerpVectors(camAnim.fromT, camAnim.toT, e);
-      camera.position.lerpVectors(camAnim.fromP, camAnim.toP, e);
-      if (camAnim.t >= 1) camAnim = null;
-    }
-    controls.update();
-    updateHover(now);
-    updateLabels();
-    renderer.render(scene, camera);
-    // eco-mode: 90프레임 롤링 평균 > 28ms → dpr 0.25 강등 (degrade-only, oscillation 방지)
-    if (_ecoDpr === 0) _ecoDpr = renderer.getPixelRatio();
-    if (_ecoPrev > 0) {
-      const dt = Math.min(now - _ecoPrev, 100); // 탭 비활성 gap 클램프
-      _ecoAcc += dt; _ecoN++;
-      if (_ecoN >= 90) {
-        const avg = _ecoAcc / _ecoN; _ecoAcc = 0; _ecoN = 0;
-        if (avg > 28 && _ecoDpr > 1) {
-          _ecoDpr = Math.max(1, _ecoDpr - 0.25);
-          const st = renderer.domElement.parentElement;
-          renderer.setPixelRatio(_ecoDpr);
-          renderer.setSize(st.clientWidth, st.clientHeight);
-        }
-      }
-    }
-    _ecoPrev = now;
-  }
-})();
+try {
+  facts = new Facts(await (await fetch(`data.json?t=${Date.now()}`)).json());
+  document.body.classList.toggle('menu-open', innerWidth > 768);
+  galaxy = new Galaxy($('#stage'), $('#overlay'), facts, { onHover: showHover, onPick: openFact });
+  $('#stDomains').textContent = number(facts.meta.domains);
+  $('#ftMeta').textContent = `${facts.meta.generated.slice(0, 10)} · ${number(facts.meta.facts)} facts · ${number(facts.projects.length)} projects`;
+  document.querySelectorAll('#kindGroup .kpill').forEach((pill, i) => { pill.title = `${facts.kinds[i].name}: ${number(facts.kinds[i].facts)} facts`; });
+  setLines(view.lines);
+  listen();
+  refresh();
+  $('#boot').classList.add('hide');
+} catch (error) {
+  $('#boot').innerHTML = `<div class="bl failed">로드 실패</div><div class="bs">${esc(error.message)}</div>`;
+  throw error;
+}

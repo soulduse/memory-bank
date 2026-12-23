@@ -1,808 +1,168 @@
-import Database from 'better-sqlite3';
-import { randomUUID } from 'crypto';
-import type { Fact, FactRevision } from './types.js';
-import { canonicalizeProject } from './project-canon.js';
+import { createHash, randomUUID } from 'node:crypto';
+import type Database from 'better-sqlite3';
 import { EMBEDDING_VERSION } from './embedding-version.js';
-import { getVecQuant, embeddingToVecBlob, vecParamSql, normalizeVecDistance, l2DistanceToSimilarity } from './db.js';
-import { factRejectReason, factTextRejectReason } from './fact-validity.js';
-import { scopeMatcher } from './project-family.js';
+import { factKrRejectReason, factRejectReason, factTextRejectReason } from './fact-validity.js';
+import { canonicalizeProject } from './project-canon.js';
+import { secretRejectReason } from './secret-scan.js';
+import { listOf } from './sql.js';
+import type { Fact, FactRevision } from './types.js';
+import { dropVector, floatsOf, putVector, storedVector } from './vectors.js';
 
-type FactVecTable = 'vec_facts' | 'vec_facts_kr' | 'vec_categories';
+type Row = Record<string, unknown>;
 
-/** dtype/scale-aware MATCH/INSERT param for a fact-side vec table: the SQL
- * placeholder (vec_int8(?) wrap for int8), the correctly-encoded blob and the
- * table's VecQuant (to normalize distances). float32 tables (pre-migration
- * DBs) and int8 tables at 127 (legacy and fresh DBs) or 600 (after
- * scripts/migrate-vec-facts-int8.mjs) are all served — the schema and the
- * recorded scale decide. */
-function vecParamFor(db: Database.Database, table: FactVecTable, embedding: number[]) {
-  const q = getVecQuant(db, table);
-  return { sql: vecParamSql(q), blob: embeddingToVecBlob(embedding, q), q };
+export const parseTags = (stored: unknown): string[] => listOf(stored).filter((tag): tag is string => typeof tag === 'string' && tag !== '');
+
+export function rowToFact(row: Row): Fact {
+  return {
+    id: row.id as string,
+    fact: row.fact as string,
+    category: row.category as Fact['category'],
+    scope_type: row.scope_type as Fact['scope_type'],
+    scope_project: (row.scope_project as string | null) ?? null,
+    source_exchange_ids: listOf(row.source_exchange_ids).filter((source) => typeof source === 'string'),
+    embedding: row.embedding ? floatsOf(row.embedding as Uint8Array) : null,
+    created_at: row.created_at as string,
+    ...(typeof row.content_at === 'string' ? { content_at: row.content_at } : {}),
+    ...(typeof row.statement_window === 'string' ? { statement_window: row.statement_window } : {}),
+    updated_at: row.updated_at as string,
+    consolidated_count: row.consolidated_count as number,
+    is_active: Boolean(row.is_active),
+    ontology_category_id: (row.ontology_category_id as string | null) ?? null,
+    coding_agent: (row.coding_agent as string | null) ?? null,
+    tags: parseTags(row.tags),
+  };
 }
 
-/**
- * DELETE+INSERT one vector (vec0 has no REPLACE). The dtype/scale is read
- * INSIDE the write transaction (BEGIN IMMEDIATE when outermost, a savepoint
- * inside a caller's transaction), so a concurrent migration swap can never
- * leave a blob encoded for the table it replaced.
- */
-function upsertFactVector(db: Database.Database, table: FactVecTable, id: string, embedding: number[]): void {
-  db.transaction(() => {
-    const p = vecParamFor(db, table, embedding);
-    db.prepare(`DELETE FROM ${table} WHERE id = ?`).run(id);
-    db.prepare(`INSERT INTO ${table} (id, embedding) VALUES (?, ${p.sql})`).run(id, p.blob);
-  }).immediate();
+const bytesOf = (vector: number[] | null | undefined): Buffer | null => (vector ? Buffer.from(new Float32Array(vector).buffer) : null);
+
+/** Whoever writes a sentence, and wherever it is from: no rest of a prompt and no credential is stored. */
+function refuseUnusable(caller: string, text: string, ...reasons: Array<string | null>): void {
+  const reason = reasons.find((found) => found !== null);
+  if (reason) throw new Error(`${caller} refused (${reason})${reason.startsWith('secret-') ? '' : `: ${String(text).slice(0, 60)}`}`);
 }
+const koreanReason = (text: string | null | undefined): string | null => factKrRejectReason(text) ?? secretRejectReason(text);
+/** A blank sentence in Korean is none. */
+const koreanOf = (text: string | null | undefined): string | null => (text?.trim() ? text : null);
 
-/**
- * Run a KNN against a fact-side vec table. Only a MISSING table (very old
- * DBs) reads as "no candidates". A migration can swap the table's dtype/scale
- * between reading it and the MATCH, so one retry re-reads it; any other
- * failure (corrupt scale record, dimension mismatch, closed handle) throws —
- * returning [] here made it look like "no relevant facts" to injection,
- * MCP search and consolidation alike.
- */
-function factKnn<T>(table: FactVecTable, run: () => T, empty: T): T {
-  try {
-    return run();
-  } catch (e) {
-    if (/no such table/i.test(e instanceof Error ? e.message : String(e))) return empty;
-    return run();
-  }
-}
-
-
-interface InsertFactParams {
+export interface NewFact {
   fact: string;
   category: string;
   scope_type: string;
   scope_project: string | null;
   source_exchange_ids: string[];
-  embedding: number[] | null;  // number[] to match generateEmbedding() return type
-  coding_agent?: string;       // e.g., 'claude-code', 'codex', 'opencode'
-  fact_kr?: string | null;     // Korean translation — enables same-language matching for Korean queries
+  /** The vector of the sentence. Without it no search finds the fact until the re-embedding worker has made one. */
+  embedding: number[] | null;
+  /** Default: claude-code. */
+  coding_agent?: string;
+  /** The sentence in Korean, with its vector: a question in Korean is nearer to that. */
+  fact_kr?: string | null;
   embedding_kr?: number[] | null;
 }
 
-interface UpdateFactParams {
-  fact?: string;
-  embedding?: number[] | null;
-  consolidated_count_increment?: boolean;
-}
-
-interface InsertRevisionParams {
-  fact_id: string;
-  previous_fact: string;
-  new_fact: string;
-  reason: string | null;
-  source_exchange_id: string | null;
-}
-
-export function insertFact(db: Database.Database, params: InsertFactParams): string {
-  // Last line of defence for every writer (extractor, capture-decision, the
-  // cc-sync memory-doc importer): template residue never reaches the table.
-  const rejectReason = factRejectReason(params);
-  if (rejectReason) throw new Error(`insertFact refused (${rejectReason}): ${String(params.fact).slice(0, 60)}`);
+export function insertFact(db: Database.Database, params: NewFact): string {
+  const korean = koreanOf(params.fact_kr);
+  refuseUnusable('insertFact', params.fact, factRejectReason(params), secretRejectReason(params.fact), koreanReason(korean));
   const id = randomUUID();
   const now = new Date().toISOString();
-  const scopeProject = params.scope_project
-    ? canonicalizeProject(db, params.scope_project)
-    : params.scope_project;
-
-  // Row + vectors in one write transaction (a savepoint inside a caller's): a
-  // failed vector write must not leave a committed row without its vector —
-  // no probe or worker re-creates a missing vec_facts row for a current-
-  // version fact, so it would be invisible to vector search for good.
   db.transaction(() => {
     db.prepare(`
       INSERT INTO facts (id, fact, category, scope_type, scope_project, source_exchange_ids, embedding, created_at, updated_at, consolidated_count, is_active, coding_agent, fact_kr, embedding_version)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 1, ?, ?, ?)
-    `).run(
-      id,
-      params.fact,
-      params.category,
-      params.scope_type,
-      scopeProject,
-      JSON.stringify(params.source_exchange_ids),
-      params.embedding ? Buffer.from(new Float32Array(params.embedding).buffer) : null,
-      now,
-      now,
-      params.coding_agent || 'claude-code',
-      params.fact_kr ?? null,
-      EMBEDDING_VERSION,
-    );
-
-    // Insert into vector index (atomic DELETE+INSERT via transaction)
-    if (params.embedding) upsertFactVector(db, 'vec_facts', id, params.embedding);
-
-    // Korean-text vector index (same-language matching for Korean queries)
-    if (params.embedding_kr) upsertFactVector(db, 'vec_facts_kr', id, params.embedding_kr);
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 1, ?, ?, ?)`).run(
+      id, params.fact, params.category, params.scope_type, params.scope_project && canonicalizeProject(db, params.scope_project),
+      JSON.stringify(params.source_exchange_ids), bytesOf(params.embedding), now, now, params.coding_agent || 'claude-code', korean, EMBEDDING_VERSION);
+    if (params.embedding) putVector(db, 'vec_facts', id, params.embedding);
+    if (korean && params.embedding_kr) putVector(db, 'vec_facts_kr', id, params.embedding_kr);
   }).immediate();
-
   return id;
 }
 
-export function getActiveFacts(db: Database.Database): Fact[] {
-  return (db.prepare('SELECT * FROM facts WHERE is_active = 1 ORDER BY consolidated_count DESC')
-    .all() as Record<string, unknown>[])
-    .map(rowToFact);
+/** The fact as it is stored now, or null when it is gone or switched off. */
+export function getActiveFact(db: Database.Database, id: string): Fact | null {
+  const row = db.prepare('SELECT * FROM facts WHERE id = ? AND is_active = 1').get(id) as Row | undefined;
+  return row ? rowToFact(row) : null;
 }
 
-export function getFactsByProject(db: Database.Database, project: string): Fact[] {
-  const canon = canonicalizeProject(db, project);
-  return (db.prepare(`
-    SELECT * FROM facts
-    WHERE is_active = 1
-      AND ((scope_type = 'project' AND scope_project = ?) OR scope_type = 'global')
-    ORDER BY consolidated_count DESC
-  `).all(canon) as Record<string, unknown>[]).map(rowToFact);
+export interface FactChanges {
+  /** Another sentence, the reason for it and, if not now, when it was given. The old one goes into the history of the fact. */
+  fact?: string;
+  reason?: string | null;
+  at?: string;
+  /** The vector of the sentence. A sentence that changes without one is not found until the re-embedding worker has made it. */
+  embedding?: number[] | null;
+  /** The sentence in Korean. When it is not given with another sentence there is none: the old one says the old sentence. */
+  fact_kr?: string | null;
+  embedding_kr?: number[] | null;
+  /** The confirmations and the sources of a fact that is merged into this one. */
+  consolidated_count_add?: number;
+  add_source_exchange_ids?: string[];
 }
 
-export function updateFact(db: Database.Database, id: string, params: UpdateFactParams): void {
-  if (params.fact !== undefined) {
-    const reason = factTextRejectReason(params.fact);
-    if (reason) throw new Error(`updateFact refused (${reason}): ${JSON.stringify(String(params.fact)).slice(0, 80)}`);
-  }
-  const now = new Date().toISOString();
-  const updates: string[] = ['updated_at = ?'];
-  const values: unknown[] = [now];
-
-  if (params.fact !== undefined) {
-    updates.push('fact = ?');
-    values.push(params.fact);
-  }
-  if (params.embedding !== undefined) {
-    updates.push('embedding = ?');
-    values.push(params.embedding ? Buffer.from(new Float32Array(params.embedding).buffer) : null);
-  }
-  if (params.consolidated_count_increment) {
-    updates.push('consolidated_count = consolidated_count + 1');
-  }
-
-  values.push(id);
-  // Row + vector together (see insertFact): the stored embedding and the
-  // index must not disagree after a failed vector write.
+export function updateFact(db: Database.Database, id: string, changes: FactChanges): void {
+  const { fact, fact_kr, embedding, embedding_kr, consolidated_count_add: count = 0, at = new Date().toISOString() } = changes;
+  if (fact !== undefined) refuseUnusable('updateFact', fact, factTextRejectReason(fact), secretRejectReason(fact));
+  refuseUnusable('updateFact: fact_kr', fact_kr ?? '', koreanReason(koreanOf(fact_kr)));
+  if (!Number.isInteger(count) || count < 0) throw new Error(`updateFact refused: ${count} is no number of confirmations`);
   db.transaction(() => {
-    db.prepare(`UPDATE facts SET ${updates.join(', ')} WHERE id = ?`).run(...values);
-    if (params.embedding) upsertFactVector(db, 'vec_facts', id, params.embedding);
+    const before = db.prepare('SELECT * FROM facts WHERE id = ?').get(id) as Row | undefined;
+    if (!before) return;
+    const isRewritten = fact !== undefined && fact !== before.fact;
+    const korean = fact_kr !== undefined ? koreanOf(fact_kr) : isRewritten ? null : before.fact_kr;
+    const hasVector = embedding ? EMBEDDING_VERSION : isRewritten || embedding === null ? 0 : before.embedding_version;
+    db.prepare(`
+      UPDATE facts SET fact = :fact, fact_kr = :korean, embedding = :embedding, embedding_version = :hasVector, updated_at = :now,
+        consolidated_count = COALESCE(consolidated_count, 0) + :count, source_exchange_ids = :sources WHERE id = :id`).run({
+      id, count, korean, hasVector, fact: fact ?? before.fact, embedding: embedding === undefined ? before.embedding : bytesOf(embedding), now: new Date().toISOString(),
+      sources: changes.add_source_exchange_ids?.length
+        ? JSON.stringify([...new Set([...listOf(before.source_exchange_ids), ...changes.add_source_exchange_ids])]) : before.source_exchange_ids,
+    });
+    if (embedding) putVector(db, 'vec_facts', id, embedding);
+    if (isRewritten || korean !== before.fact_kr) dropVector(db, 'vec_facts_kr', id);
+    if (korean && embedding_kr) putVector(db, 'vec_facts_kr', id, embedding_kr);
+    if (!isRewritten) return;
+    insertRevision(db, { fact_id: id, previous_fact: before.fact as string, new_fact: fact, reason: changes.reason ?? null, source_exchange_id: null }, at);
+    retireReview(db, before, at);
   }).immediate();
 }
 
+/** "verified" was said of a sentence. When that changes the tag goes into `review_history`, with a digest of the sentence it was said of. */
+function retireReview(db: Database.Database, { id, fact, tags, review_history }: Row, at: string): void {
+  const rest = parseTags(tags).filter((tag) => tag !== 'verified');
+  if (rest.length === parseTags(tags).length) return;
+  const reviews = [...listOf(review_history), { tag: 'verified', content_sha256: createHash('sha256').update(fact as string).digest('hex'), archived_at: at }];
+  db.prepare('UPDATE facts SET tags = ?, review_history = ? WHERE id = ?').run(rest.length > 0 ? JSON.stringify(rest) : null, JSON.stringify(reviews), id);
+}
+
+/** The Korean sentence of a fact, or null. `vector` is null when it has none, as that of a fact that is switched off. */
+export function getFactKorean(db: Database.Database, id: string): { text: string; vector: number[] | null } | null {
+  const text = db.prepare('SELECT fact_kr FROM facts WHERE id = ?').pluck().get(id) as string | null | undefined;
+  return text?.trim() ? { text, vector: storedVector(db, 'vec_facts_kr', id) } : null;
+}
+
+/** Give a fact its Korean sentence. That is no change of the fact: `updated_at`, which says how recent it is, stays. */
+export function setFactKorean(db: Database.Database, id: string, text: string, vector: number[]): void {
+  refuseUnusable('setFactKorean', text, koreanReason(text));
+  db.transaction(() => {
+    if (db.prepare('UPDATE facts SET fact_kr = ? WHERE id = ?').run(text, id).changes === 0) throw new Error(`setFactKorean: fact not found: ${id}`);
+    putVector(db, 'vec_facts_kr', id, vector);
+  }).immediate();
+}
+
+/** Switch a fact off: it stays, and nothing finds it. */
 export function deactivateFact(db: Database.Database, id: string): void {
-  db.prepare('UPDATE facts SET is_active = 0, updated_at = ? WHERE id = ?').run(
-    new Date().toISOString(),
-    id,
-  );
-  // Deactivated facts must not occupy vector index slots
-  db.prepare('DELETE FROM vec_facts WHERE id = ?').run(id);
-  db.prepare('DELETE FROM vec_facts_kr WHERE id = ?').run(id);
+  db.transaction(() => {
+    db.prepare('UPDATE facts SET is_active = 0, updated_at = ? WHERE id = ?').run(new Date().toISOString(), id);
+    for (const table of ['vec_facts', 'vec_facts_kr']) dropVector(db, table, id);
+  }).immediate();
 }
 
-export function deleteFact(db: Database.Database, id: string): void {
-  db.prepare('DELETE FROM vec_facts WHERE id = ?').run(id);
-  db.prepare('DELETE FROM vec_facts_kr WHERE id = ?').run(id);
-  db.prepare('DELETE FROM fact_revisions WHERE fact_id = ?').run(id);
-  db.prepare('DELETE FROM facts WHERE id = ?').run(id);
-}
-
-export function insertRevision(db: Database.Database, params: InsertRevisionParams): string {
+export function insertRevision(db: Database.Database, revision: Omit<FactRevision, 'id' | 'created_at'>, at = new Date().toISOString()): string {
   const id = randomUUID();
   db.prepare(`
     INSERT INTO fact_revisions (id, fact_id, previous_fact, new_fact, reason, source_exchange_id, created_at)
-    VALUES (?, ?, ?, ?, ?, ?, ?)
-  `).run(id, params.fact_id, params.previous_fact, params.new_fact, params.reason, params.source_exchange_id, new Date().toISOString());
+    VALUES (:id, :fact_id, :previous_fact, :new_fact, :reason, :source_exchange_id, :at)`).run({ ...revision, id, at });
   return id;
 }
 
-export function getRevisions(db: Database.Database, factId: string): FactRevision[] {
-  return db.prepare(
-    'SELECT * FROM fact_revisions WHERE fact_id = ? ORDER BY created_at DESC'
-  ).all(factId) as FactRevision[];
-}
-
-/** Options of searchSimilarFacts that only the injection selection (and its replay bench) passes. */
-export interface FactSearchOptions {
-  /** Widen the project scope to the repository family (project-family.ts). */
-  scopeFamily?: boolean;
-  /**
-   * Replay bench only: which vector rows existed at the replayed moment. Applied
-   * BEFORE the overfetch cut, so the cut sees the same top rows the index held
-   * then (rows added later cannot crowd them out).
-   */
-  visibleId?: (id: string) => boolean;
-}
-
-const VISIBLE_FETCH_CAP = 6400;
-
-export function searchSimilarFacts(
-  db: Database.Database,
-  embedding: number[],
-  project: string | null,
-  limit: number = 5,
-  threshold: number = 0.85,
-  opts: FactSearchOptions = {},
-): Array<{ fact: Fact; distance: number }> {
-  const canonProject = project ? canonicalizeProject(db, project) : project;
-  const inScope = scopeMatcher(canonProject, opts.scopeFamily === true);
-
-  // Search both language indexes: the query language is unknown, and
-  // multilingual models score same-language pairs far higher than
-  // cross-language pairs. Keep the best (smallest) distance per fact id.
-  //
-  // Overfetch well beyond `limit`: the scope filter below runs AFTER the
-  // vector lookup, and in a multi-project DB the global top-N is easily
-  // dominated by other projects' facts — fetching only limit*2 starves the
-  // requested scope of candidates entirely.
-  const candidateFetch = Math.max(limit * 2, 50);
-  // Per-table dtype: the two language indexes can be at DIFFERENT dtypes
-  // mid-migration, and int8 distances come back ×scale — normalize
-  // BEFORE the cross-table merge or the scales are incomparable.
-  const knn = (table: FactVecTable, n: number) => factKnn(table, () => {
-    const p = vecParamFor(db, table, embedding);
-    const rows = db.prepare(`
-      SELECT id, distance FROM ${table}
-      WHERE embedding MATCH ${p.sql}
-      ORDER BY distance
-      LIMIT ?
-    `).all(p.blob, n) as Array<{ id: string; distance: number }>;
-    for (const r of rows) r.distance = normalizeVecDistance(r.distance, p.q);
-    return rows;
-  }, [] as Array<{ id: string; distance: number }>);
-  const visibleId = opts.visibleId;
-  const fetch = (table: FactVecTable) => {
-    if (!visibleId) return knn(table, candidateFetch);
-    // Grow the fetch until candidateFetch visible rows are in hand (or the index runs out).
-    for (let n = candidateFetch * 4; ; n = Math.min(n * 4, VISIBLE_FETCH_CAP)) {
-      const rows = knn(table, n);
-      const visible = rows.filter((r) => visibleId(r.id));
-      if (visible.length >= candidateFetch || rows.length < n || n >= VISIBLE_FETCH_CAP) return visible.slice(0, candidateFetch);
-    }
-  };
-
-  const best = new Map<string, number>();
-  for (const vr of [...fetch('vec_facts'), ...fetch('vec_facts_kr')]) {
-    const cur = best.get(vr.id);
-    if (cur === undefined || vr.distance < cur) best.set(vr.id, vr.distance);
-  }
-  const merged = [...best.entries()]
-    .map(([id, distance]) => ({ id, distance }))
-    .sort((a, b) => a.distance - b.distance);
-
-  const results: Array<{ fact: Fact; distance: number }> = [];
-  for (const vr of merged) {
-    // L2 distance -> cosine similarity approximation
-    const similarity = l2DistanceToSimilarity(vr.distance);
-    if (similarity < threshold) continue;
-
-    // embedding_version filter: during a model migration the vector tables
-    // can still hold old-model rows; comparing them against a current-model
-    // query embedding silently misranks. Skip until the worker upgrades them.
-    const row = db.prepare(
-      'SELECT * FROM facts WHERE id = ? AND is_active = 1 AND embedding_version = ?'
-    ).get(vr.id, EMBEDDING_VERSION) as Record<string, unknown> | undefined;
-    if (!row) continue;
-
-    const fact = rowToFact(row);
-    // Scope filter: same project (or its repository family, when asked) or global only
-    if (fact.scope_type === 'project' && !inScope(fact.scope_project)) continue;
-
-    results.push({ fact, distance: vr.distance });
-    if (results.length >= limit) break;
-  }
-
-  return results;
-}
-
-/**
- * Distance from `embedding` to one fact's stored vectors: the smaller of its
- * English and Korean vectors — the same rule the KNN above ranks by (it keeps
- * the best distance per id across both tables), normalized for int8 tables.
- * null when the fact has no vector of the current embedding version.
- */
-export function factVectorDistance(db: Database.Database, factId: string, embedding: number[]): number | null {
-  const row = db.prepare('SELECT embedding_version FROM facts WHERE id = ?').get(factId) as { embedding_version: number } | undefined;
-  if (!row || row.embedding_version !== EMBEDDING_VERSION) return null;
-  let best: number | null = null;
-  for (const table of ['vec_facts', 'vec_facts_kr'] as const) {
-    const d = factKnn(table, () => {
-      const p = vecParamFor(db, table, embedding);
-      const hit = db.prepare(`SELECT vec_distance_l2(embedding, ${p.sql}) AS d FROM ${table} WHERE id = ?`)
-        .get(p.blob, factId) as { d: number } | undefined;
-      return hit ? normalizeVecDistance(hit.d, p.q) : null;
-    }, null as number | null);
-    if (d !== null && (best === null || d < best)) best = d;
-  }
-  return best;
-}
-
-/**
- * Nearest active facts restricted to EXACTLY one scope — used by consolidation
- * so a project-private fact and a global fact can never be compared/merged
- * across the boundary (which would leak private text into global memory or let
- * one project mutate shared global facts). The scope filter is applied to the
- * FULL overfetched candidate list BEFORE truncation, so a same-scope match is
- * not starved out by closer out-of-scope rows (which the general
- * searchSimilarFacts truncates first).
- *
- * scope: { type:'global' } → global facts only.
- *        { type:'project', project } → that project's own facts only (no global).
- */
-export function searchSimilarFactsSameScope(
-  db: Database.Database,
-  embedding: number[],
-  scope: { type: 'global' } | { type: 'project'; project: string },
-  limit: number = 5,
-  threshold: number = 0.85,
-): Array<{ fact: Fact; distance: number }> {
-  const canonProject = scope.type === 'project' ? canonicalizeProject(db, scope.project) : null;
-
-  // Early out only if the scope is genuinely empty (nothing to match against).
-  const scopeCount = scope.type === 'global'
-    ? (db.prepare("SELECT COUNT(*) AS n FROM facts WHERE is_active = 1 AND scope_type = 'global' AND embedding_version = ?").get(EMBEDDING_VERSION) as { n: number }).n
-    : (db.prepare("SELECT COUNT(*) AS n FROM facts WHERE is_active = 1 AND scope_type = 'project' AND scope_project = ? AND embedding_version = ?").get(canonProject, EMBEDDING_VERSION) as { n: number }).n;
-  if (scopeCount === 0) return [];
-
-  // fetchN returns rows AND whether the index returned fewer than requested
-  // (i.e. it was exhausted). We page on the VECTOR-TABLE row count, not the
-  // active-fact count: the vec tables can hold stale/old-version rows that rank
-  // ahead of a valid in-scope row and are only rejected later by the
-  // embedding_version filter, so bounding by active facts could stop before
-  // reaching the match. `exhausted` is the correct, index-size-independent stop.
-  const fetchN = (table: FactVecTable, n: number): { rows: Array<{ id: string; distance: number }>; exhausted: boolean } =>
-    factKnn(table, () => {
-      const p = vecParamFor(db, table, embedding);
-      const rows = db.prepare(`
-        SELECT id, distance FROM ${table}
-        WHERE embedding MATCH ${p.sql} ORDER BY distance LIMIT ?
-      `).all(p.blob, n) as Array<{ id: string; distance: number }>;
-      // Normalize ×scale int8 distances BEFORE the cross-table merge.
-      for (const r of rows) r.distance = normalizeVecDistance(r.distance, p.q);
-      return { rows, exhausted: rows.length < n };
-    }, { rows: [], exhausted: true });
-
-  const HARD_CAP = 100_000; // safety ceiling so a pathological index can't loop unbounded
-  let fetchCount = Math.max(limit * 20, 200);
-  let results: Array<{ fact: Fact; distance: number }> = [];
-  for (;;) {
-    const a = fetchN('vec_facts', fetchCount);
-    const b = fetchN('vec_facts_kr', fetchCount);
-    const best = new Map<string, number>();
-    for (const vr of [...a.rows, ...b.rows]) {
-      const cur = best.get(vr.id);
-      if (cur === undefined || vr.distance < cur) best.set(vr.id, vr.distance);
-    }
-    const merged = [...best.entries()].map(([id, distance]) => ({ id, distance })).sort((x, y) => x.distance - y.distance);
-
-    results = [];
-    for (const vr of merged) {
-      const similarity = l2DistanceToSimilarity(vr.distance);
-      if (similarity < threshold) continue;
-      const row = db.prepare(
-        'SELECT * FROM facts WHERE id = ? AND is_active = 1 AND embedding_version = ?'
-      ).get(vr.id, EMBEDDING_VERSION) as Record<string, unknown> | undefined;
-      if (!row) continue;
-      const fact = rowToFact(row);
-      if (scope.type === 'global') {
-        if (fact.scope_type !== 'global') continue;
-      } else if (fact.scope_type !== 'project' || fact.scope_project !== canonProject) {
-        continue;
-      }
-      results.push({ fact, distance: vr.distance });
-      if (results.length >= limit) break;
-    }
-
-    // Stop when we have enough, both indexes are exhausted, or we hit the cap.
-    const bothExhausted = a.exhausted && b.exhausted;
-    if (results.length >= limit || bothExhausted || fetchCount >= HARD_CAP) break;
-    fetchCount = Math.min(fetchCount * 4, HARD_CAP);
-  }
-
-  return results;
-}
-
-/**
- * Get top facts using a relevance score that combines:
- * - Confirmation count (consolidated_count) — how established is this fact
- * - Recency (updated_at) — how recent is this fact
- * - Scope priority — project-specific facts rank higher than global for that project
- *
- * Score = (log2(consolidated_count + 1) * 3) + recency_bonus + scope_bonus
- *   recency_bonus: 5 if updated in last 7 days, 3 if last 30 days, 1 if last 90 days, 0 otherwise
- *   scope_bonus: 2 for project-scoped facts, 0 for global
- *
- * Project facts are guaranteed up to half of the result slots: heavily-confirmed
- * global facts otherwise outscore any newly extracted project fact (count=1)
- * forever, so project context would never surface in injection.
- */
-export function getTopFacts(db: Database.Database, rawProject: string, limit: number = 10): Fact[] {
-  const project = canonicalizeProject(db, rawProject);
-  const now = new Date();
-  const d7 = new Date(now.getTime() - 7 * 86400000).toISOString();
-  const d30 = new Date(now.getTime() - 30 * 86400000).toISOString();
-  const d90 = new Date(now.getTime() - 90 * 86400000).toISOString();
-
-  const scoreExpr = `
-      (
-        CASE WHEN consolidated_count > 0 THEN (3.0 * (1.0 + LOG(consolidated_count + 1) / LOG(2))) ELSE 3.0 END
-        + CASE WHEN updated_at >= ? THEN 5 WHEN updated_at >= ? THEN 3 WHEN updated_at >= ? THEN 1 ELSE 0 END
-        + CASE WHEN scope_type = 'project' AND scope_project = ? THEN 2 ELSE 0 END
-      ) as relevance_score`;
-
-  type ScoredRow = Record<string, unknown> & { relevance_score: number };
-
-  const projectRows = db.prepare(`
-    SELECT *, ${scoreExpr}
-    FROM facts
-    WHERE is_active = 1 AND scope_type = 'project' AND scope_project = ?
-    ORDER BY relevance_score DESC
-    LIMIT ?
-  `).all(d7, d30, d90, project, project, limit) as ScoredRow[];
-
-  const globalRows = db.prepare(`
-    SELECT *, ${scoreExpr}
-    FROM facts
-    WHERE is_active = 1 AND scope_type = 'global'
-    ORDER BY relevance_score DESC
-    LIMIT ?
-  `).all(d7, d30, d90, project, limit) as ScoredRow[];
-
-  const reserved = Math.ceil(limit / 2);
-  const guaranteed = projectRows.slice(0, reserved);
-  const rest = [...projectRows.slice(reserved), ...globalRows]
-    .sort((a, b) => b.relevance_score - a.relevance_score)
-    .slice(0, Math.max(0, limit - guaranteed.length));
-
-  return [...guaranteed, ...rest]
-    .sort((a, b) => b.relevance_score - a.relevance_score)
-    .map(rowToFact);
-}
-
-/**
- * Legacy: get facts by pure confirmation count (for backward compatibility).
- */
-export function getTopFactsByCount(db: Database.Database, project: string, limit: number = 10): Fact[] {
-  return (db.prepare(`
-    SELECT * FROM facts
-    WHERE is_active = 1
-      AND ((scope_type = 'project' AND scope_project = ?) OR scope_type = 'global')
-    ORDER BY consolidated_count DESC
-    LIMIT ?
-  `).all(canonicalizeProject(db, project), limit) as Record<string, unknown>[]).map(rowToFact);
-}
-
-export function getNewFactsSince(db: Database.Database, project: string, since: string): Fact[] {
-  return (db.prepare(`
-    SELECT * FROM facts
-    WHERE is_active = 1
-      AND created_at > ?
-      AND ((scope_type = 'project' AND scope_project = ?) OR scope_type = 'global')
-    ORDER BY created_at ASC
-  `).all(since, canonicalizeProject(db, project)) as Record<string, unknown>[]).map(rowToFact);
-}
-
-/**
- * All active facts after a KEYSET cursor `(createdAt, id)`, EVERY scope/project,
- * each row once, ordered by (created_at, id). The composite key is what makes
- * the consolidate cursor strictly monotonic PER FACT: ordering by created_at
- * alone stalls when a whole timestamp group is larger than the per-run budget
- * (the cursor can't advance into a shared timestamp without risking a skip), so
- * `id` is the unique tiebreaker that lets the drain progress one fact at a time.
- *
- * cursor null → from the beginning (all active facts).
- *
- * KNOWN LIMITATION (best-effort dedup): a fact IMPORTED mid-drain with an old
- * `created_at` that sorts before the current cursor is not re-driven by this
- * pass (it's still a similarity CANDIDATE for future facts, so a duplicate is
- * still caught opportunistically). Consolidation is a background convenience,
- * not an exhaustive guarantee, so this is accepted rather than adding a
- * full re-scan on every import.
- */
-export function getAllNewFactsSince(
-  db: Database.Database,
-  cursor: { createdAt: string; id: string } | null,
-  limit: number = 2000,
-): Fact[] {
-  // Bounded page (keyset) — NEVER materialize the whole table: seeding from the
-  // beginning could otherwise pull tens of thousands of rows into memory in one
-  // query. The keyset cursor makes each run resume exactly where the last ended,
-  // so the backlog drains page-by-page. The idx_facts_active_created_id index
-  // (is_active, created_at, id) serves both the filter and the ORDER BY without
-  // a temp sort.
-  if (!cursor) {
-    return (db.prepare(`
-      SELECT * FROM facts WHERE is_active = 1 ORDER BY created_at ASC, id ASC LIMIT ?
-    `).all(limit) as Record<string, unknown>[]).map(rowToFact);
-  }
-  return (db.prepare(`
-    SELECT * FROM facts
-    WHERE is_active = 1
-      AND (created_at > ? OR (created_at = ? AND id > ?))
-    ORDER BY created_at ASC, id ASC LIMIT ?
-  `).all(cursor.createdAt, cursor.createdAt, cursor.id, limit) as Record<string, unknown>[]).map(rowToFact);
-}
-
-/**
- * Search facts across ALL projects (no scope filter).
- * Used for cross-project knowledge transfer.
- */
-export function searchAllFacts(
-  db: Database.Database,
-  embedding: number[],
-  limit: number = 10,
-  threshold: number = 0.6,
-): Array<{ fact: Fact; distance: number }> {
-  const vecResults = factKnn('vec_facts', () => {
-    const pAll = vecParamFor(db, 'vec_facts', embedding);
-    const rows = db.prepare(`
-      SELECT id, distance
-      FROM vec_facts
-      WHERE embedding MATCH ${pAll.sql}
-      ORDER BY distance
-      LIMIT ?
-    `).all(pAll.blob, limit * 2) as Array<{ id: string; distance: number }>;
-    for (const r of rows) r.distance = normalizeVecDistance(r.distance, pAll.q);
-    return rows;
-  }, [] as Array<{ id: string; distance: number }>);
-
-  const results: Array<{ fact: Fact; distance: number }> = [];
-  for (const vr of vecResults) {
-    const similarity = l2DistanceToSimilarity(vr.distance);
-    if (similarity < threshold) continue;
-
-    const row = db.prepare('SELECT * FROM facts WHERE id = ? AND is_active = 1').get(vr.id) as Record<string, unknown> | undefined;
-    if (!row) continue;
-
-    results.push({ fact: rowToFact(row), distance: vr.distance });
-    if (results.length >= limit) break;
-  }
-
-  return results;
-}
-
-function rowToFact(row: Record<string, unknown>): Fact {
-  const embeddingRaw = row['embedding'];
-  let embedding: Float32Array | null = null;
-  if (embeddingRaw instanceof Buffer) {
-    embedding = new Float32Array(embeddingRaw.buffer, embeddingRaw.byteOffset, embeddingRaw.byteLength / 4);
-  } else if (embeddingRaw instanceof Uint8Array) {
-    embedding = new Float32Array(embeddingRaw.buffer, embeddingRaw.byteOffset, embeddingRaw.byteLength / 4);
-  }
-
-  return {
-    id: row['id'] as string,
-    fact: row['fact'] as string,
-    category: row['category'] as Fact['category'],
-    scope_type: row['scope_type'] as Fact['scope_type'],
-    scope_project: (row['scope_project'] as string | null) ?? null,
-    source_exchange_ids: row['source_exchange_ids']
-      ? JSON.parse(row['source_exchange_ids'] as string)
-      : [],
-    embedding,
-    created_at: row['created_at'] as string,
-    updated_at: row['updated_at'] as string,
-    consolidated_count: row['consolidated_count'] as number,
-    is_active: Boolean(row['is_active']),
-    ontology_category_id: (row['ontology_category_id'] as string | null) ?? null,
-    coding_agent: (row['coding_agent'] as string | null) ?? null,
-    tags: parseTags(row['tags']),
-  };
-}
-
-// ─────────────────────────────────────────────────────────────────────────────
-// User tags
-//
-// The ontology overlay (domain/category) is LLM-generated: useful, but the user
-// cannot address it. Tags are the one labelling axis a person controls directly.
-// The automatic pipeline (fact-extractor, consolidator, ontology-classifier)
-// never writes this column, so a tag survives re-classification and re-embedding.
-// ─────────────────────────────────────────────────────────────────────────────
-
-/** Max characters in one tag. Long enough for "needs-verification", short
- *  enough that a tag stays a label rather than a sentence. */
-export const MAX_TAG_LENGTH = 64;
-/** Max tags on one fact. Bounds the JSON column and keeps LIKE scans cheap. */
-export const MAX_TAGS_PER_FACT = 32;
-
-/** Characters allowed in a tag: any unicode letter/number (Korean included)
- *  plus - _ . / : — deliberately excluding " and \ so a tag can never break
- *  the JSON encoding or the LIKE matcher below. */
-const TAG_ALLOWED = /^[\p{L}\p{N}\-_./:]+$/u;
-
-/**
- * Normalize one user-supplied tag: trim, collapse inner whitespace to '-',
- * lowercase. Returns null when the result is empty, too long, or contains a
- * disallowed character — callers must treat null as "reject", never as "skip
- * silently", so a typo surfaces instead of vanishing.
- */
-export function normalizeTag(raw: string): string | null {
-  if (typeof raw !== 'string') return null;
-  const collapsed = raw.trim().replace(/\s+/g, '-').toLowerCase();
-  if (!collapsed) return null;
-  if (collapsed.length > MAX_TAG_LENGTH) return null;
-  if (!TAG_ALLOWED.test(collapsed)) return null;
-  return collapsed;
-}
-
-/**
- * Parse the stored tags column. A row written by this module is always valid
- * JSON; a row hand-edited via sqlite3 may not be. Rather than throwing inside
- * every read path (which would take down search for one bad row), an
- * unparseable value degrades to [] — the fact stays fully searchable, it just
- * shows no tags. Use `memory-bank tags --verify` to find such rows.
- */
-export function parseTags(raw: unknown): string[] {
-  if (typeof raw !== 'string' || !raw) return [];
-  try {
-    const parsed: unknown = JSON.parse(raw);
-    if (!Array.isArray(parsed)) return [];
-    return parsed.filter((t): t is string => typeof t === 'string' && t.length > 0);
-  } catch {
-    return [];
-  }
-}
-
-function requireFactRow(db: Database.Database, factId: string): { tags: string[] } {
-  const row = db.prepare('SELECT tags FROM facts WHERE id = ?').get(factId) as
-    | { tags: string | null }
-    | undefined;
-  if (!row) throw new Error(`fact not found: ${factId}`);
-  return { tags: parseTags(row.tags) };
-}
-
-function writeTags(db: Database.Database, factId: string, tags: string[]): void {
-  db.prepare('UPDATE facts SET tags = ? WHERE id = ?').run(
-    tags.length ? JSON.stringify(tags) : null,
-    factId
-  );
-}
-
-/** Tags currently on a fact. Throws when the fact does not exist. */
-export function getFactTags(db: Database.Database, factId: string): string[] {
-  return requireFactRow(db, factId).tags;
-}
-
-/**
- * Add tags to a fact (set union, order-stable). Rejects the whole call when any
- * input tag is invalid or the result would exceed MAX_TAGS_PER_FACT — a partial
- * apply would leave the user unsure which tags landed.
- */
-export function addFactTags(
-  db: Database.Database,
-  factId: string,
-  rawTags: string[]
-): { tags: string[]; added: string[] } {
-  const normalized: string[] = [];
-  for (const raw of rawTags) {
-    const tag = normalizeTag(raw);
-    if (!tag) throw new Error(`invalid tag: ${JSON.stringify(raw)}`);
-    normalized.push(tag);
-  }
-  const current = requireFactRow(db, factId).tags;
-  const seen = new Set(current);
-  const added: string[] = [];
-  for (const tag of normalized) {
-    if (seen.has(tag)) continue;
-    seen.add(tag);
-    added.push(tag);
-  }
-  const next = [...current, ...added];
-  if (next.length > MAX_TAGS_PER_FACT) {
-    throw new Error(
-      `too many tags on ${factId}: ${next.length} > ${MAX_TAGS_PER_FACT}`
-    );
-  }
-  if (added.length) writeTags(db, factId, next);
-  return { tags: next, added };
-}
-
-/** Remove tags from a fact. Tags that were not present are reported, not an error. */
-export function removeFactTags(
-  db: Database.Database,
-  factId: string,
-  rawTags: string[]
-): { tags: string[]; removed: string[]; absent: string[] } {
-  const targets = new Set<string>();
-  const absentInput: string[] = [];
-  for (const raw of rawTags) {
-    const tag = normalizeTag(raw);
-    if (!tag) { absentInput.push(raw); continue; }
-    targets.add(tag);
-  }
-  const current = requireFactRow(db, factId).tags;
-  const next = current.filter((t) => !targets.has(t));
-  const removed = current.filter((t) => targets.has(t));
-  const absent = [...targets].filter((t) => !current.includes(t)).concat(absentInput);
-  if (removed.length) writeTags(db, factId, next);
-  return { tags: next, removed, absent };
-}
-
-/** Replace a fact's tags wholesale. Passing [] clears them. */
-export function setFactTags(
-  db: Database.Database,
-  factId: string,
-  rawTags: string[]
-): string[] {
-  const next: string[] = [];
-  for (const raw of rawTags) {
-    const tag = normalizeTag(raw);
-    if (!tag) throw new Error(`invalid tag: ${JSON.stringify(raw)}`);
-    if (!next.includes(tag)) next.push(tag);
-  }
-  if (next.length > MAX_TAGS_PER_FACT) {
-    throw new Error(`too many tags: ${next.length} > ${MAX_TAGS_PER_FACT}`);
-  }
-  requireFactRow(db, factId); // existence check — fail loud on a bad id
-  writeTags(db, factId, next);
-  return next;
-}
-
-/**
- * All tags in use with their fact counts, most used first. Scans only rows that
- * actually carry tags, so cost tracks tagged facts rather than total facts.
- */
-export function listTags(
-  db: Database.Database,
-  opts: { project?: string; includeInactive?: boolean } = {}
-): Array<{ tag: string; count: number }> {
-  const where: string[] = ['tags IS NOT NULL'];
-  const params: unknown[] = [];
-  if (!opts.includeInactive) where.push('is_active = 1');
-  if (opts.project) {
-    const canon = canonicalizeProject(db, opts.project);
-    where.push("((scope_type = 'project' AND scope_project = ?) OR scope_type = 'global')");
-    params.push(canon);
-  }
-  const rows = db
-    .prepare(`SELECT tags FROM facts WHERE ${where.join(' AND ')}`)
-    .all(...params) as Array<{ tags: string | null }>;
-
-  const counts = new Map<string, number>();
-  for (const row of rows) {
-    for (const tag of parseTags(row.tags)) {
-      counts.set(tag, (counts.get(tag) ?? 0) + 1);
-    }
-  }
-  return [...counts.entries()]
-    .map(([tag, count]) => ({ tag, count }))
-    .sort((a, b) => b.count - a.count || a.tag.localeCompare(b.tag));
-}
-
-/**
- * Facts carrying the given tags. `match: 'all'` (default) requires every tag,
- * 'any' requires at least one. Matching is done on the JSON text with the
- * surrounding quotes included, so "api" never matches "api-v2".
- */
-export function findFactsByTags(
-  db: Database.Database,
-  rawTags: string[],
-  opts: { project?: string; match?: 'all' | 'any'; limit?: number; includeInactive?: boolean } = {}
-): Fact[] {
-  const tags: string[] = [];
-  for (const raw of rawTags) {
-    const tag = normalizeTag(raw);
-    if (!tag) throw new Error(`invalid tag: ${JSON.stringify(raw)}`);
-    if (!tags.includes(tag)) tags.push(tag);
-  }
-  if (!tags.length) return [];
-
-  const where: string[] = ['tags IS NOT NULL'];
-  const params: unknown[] = [];
-  if (!opts.includeInactive) where.push('is_active = 1');
-  if (opts.project) {
-    const canon = canonicalizeProject(db, opts.project);
-    where.push("((scope_type = 'project' AND scope_project = ?) OR scope_type = 'global')");
-    params.push(canon);
-  }
-  const joiner = opts.match === 'any' ? ' OR ' : ' AND ';
-  const tagClauses = tags.map(() => `tags LIKE '%"' || ? || '"%'`);
-  where.push(`(${tagClauses.join(joiner)})`);
-  params.push(...tags);
-
-  const limit = Math.max(1, Math.min(opts.limit ?? 50, 500));
-  const rows = db
-    .prepare(
-      `SELECT * FROM facts WHERE ${where.join(' AND ')} ORDER BY updated_at DESC LIMIT ?`
-    )
-    .all(...params, limit) as Array<Record<string, unknown>>;
-  return rows.map((row) => rowToFact(row));
-}
+/** The last one first. */
+export const getRevisions = (db: Database.Database, factId: string): FactRevision[] =>
+  db.prepare('SELECT * FROM fact_revisions WHERE fact_id = ? ORDER BY julianday(created_at) DESC, rowid DESC').all(factId) as FactRevision[];

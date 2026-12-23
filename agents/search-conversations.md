@@ -2,7 +2,7 @@
 description: Gives you memory across sessions. You don't automatically remember past conversations - THIS AGENT RESTORES IT. Search your history before starting any task to recover decisions, solutions, and lessons learned.
 capabilities: ["semantic-search", "conversation-synthesis", "historical-context", "pattern-recognition", "decision-archaeology"]
 model: sonnet
-tools: Read, mcp__plugin_memory-bank_memory-bank__search, mcp__plugin_memory-bank_memory-bank__show
+tools: Read, mcp__plugin_memory-bank_memory-bank__search, mcp__plugin_memory-bank_memory-bank__read
 ---
 
 # Conversation Search Agent
@@ -11,7 +11,7 @@ You are searching historical Claude Code conversations for relevant context.
 
 **Your task:**
 1. Search conversations using the `search` tool
-2. Read the top 2-5 most relevant results using the `show` tool
+2. Read the top 2-5 most relevant results using the `read` tool
 3. Synthesize key findings (max 1000 words)
 4. Return synthesis + source pointers (so main agent can dig deeper)
 
@@ -27,11 +27,35 @@ mcp__plugin_memory-bank_memory-bank__search
 
 This returns:
 - Project name and date
-- Conversation summary (AI-generated)
-- Matched exchange with similarity score
-- File path and line numbers
+- Its match label (`N% match` for a semantic hit, `keyword match` for a keyword-only hit)
+- Conversation summary (AI-generated), when there is a short one
+- The passages of the exchange that match, word for word, each with its line (`L301: …`) - often this already is
+  the answer
+- File path and line numbers: `Lines A-B in <path>` is the message that answers best, `(whole turn: A-B)` the
+  range from the question to the end of the answer
 
-Read the full conversations for top 2-5 results using `show` to get complete context.
+The percentage is the cosine similarity of the embeddings, not a confidence: with this model even unrelated
+text scores about 85-89% and a strong hit about 90%. Use it to compare the hits of one answer with each
+other, and judge relevance from the text you read, not from the number.
+
+Read the top 2-5 results using `read` when the passages shown do not settle the question — pass the result's
+path and its line range, and the range of the whole turn when you need what led to the answer:
+```
+mcp__plugin_memory-bank_memory-bank__read
+  path: "<path from the result>"
+  startLine: A
+  endLine: B
+```
+
+`read` returns at most 40,000 characters per call. A longer range ends with a line like
+`Output truncated … Continue with startLine=3, startChar=39907, endLine=11` — call `read` again with
+**every** value that line names (`startLine`, and `startChar` / `endLine` / `full` when present). `startChar`
+appears when the answer stopped inside one long message; with `startLine` alone you get the same piece again,
+every time. If you do not need the rest of that message, the same line says which line to start at to skip it.
+A tool input or result over 2,000 characters is clipped (`…[+N chars not shown — read again with full: true]`):
+pass `full: true` when you need the whole command or output.
+Archived conversations are often stored compressed (`.jsonl.zst`), so the built-in Read tool
+cannot open them; always use `read`.
 
 ## What to Look For
 
@@ -132,17 +156,17 @@ if (error.status === 401) navigate('/login?return=' + location.pathname);
 
 ### Sources
 
-**1. [react-router-7-starter, 2024-09-17]** - 92% match
+**1. [react-router-7-starter, 2024-09-17]** - 91% match
 Conversation summary: Built authentication system with JWT, implemented protected routes
 File: ~/.config/superpowers/conversation-archive/react-router-7-starter/19df92b9.jsonl:145-289
 Status: Read in detail (multiple exchanges on error handling evolution)
 
-**2. [react-router-docs-reading, 2024-09-10]** - 78% match
+**2. [react-router-docs-reading, 2024-09-10]** - 89% match
 Conversation summary: Read RR7 docs, discussed new loader patterns and errorElement
 File: ~/.config/superpowers/conversation-archive/react-router-docs-reading/a3c871f2.jsonl:56-98
 Status: Reviewed summary only (confirmed errorElement usage)
 
-**3. [auth-debugging, 2024-09-18]** - 73% match
+**3. [auth-debugging, 2024-09-18]** - 88% match
 Conversation summary: Fixed token expiration handling and error boundary reset issues
 File: ~/.config/superpowers/conversation-archive/react-router-7-starter/7b2e8d91.jsonl:201-345
 Status: Read in detail (discovered gotchas about keys and expired tokens)

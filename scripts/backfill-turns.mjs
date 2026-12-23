@@ -1,12 +1,13 @@
 // Enrich existing records by exact archive line range. Never re-embed or replace prose.
 import { initDatabase } from '../dist/db.js';
 import { readArchiveFile } from '../dist/archive-io.js';
-import { isExcludedProject, getExcludedProjects } from '../dist/paths.js';
 import { normalizeCodexRollout } from '../dist/codex-parser.js';
-import { getIndexDir } from '../dist/paths.js';
+import { ensureNativeAbi } from '../dist/node-abi.js';
+import { getExcludedProjects, getIndexDir, isExcludedProject } from '../dist/paths.js';
 import fs from 'node:fs';
 import path from 'node:path';
 
+ensureNativeAbi('backfill-turns');
 const db = initDatabase();
 const excluded = getExcludedProjects();
 const state = path.join(getIndexDir(), 'codex-sync-state.json');

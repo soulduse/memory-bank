@@ -1,110 +1,25 @@
-import { searchConversations, formatResults, searchMultipleConcepts, formatMultiConceptResults } from './search.js';
-const args = process.argv.slice(2);
-// Parse arguments
-let mode = 'both';
-let after;
-let before;
-const filters = {};
-let limit = 10;
-const queries = [];
-for (let i = 0; i < args.length; i++) {
-    const arg = args[i];
-    if (arg === '--help' || arg === '-h') {
-        console.log(`
-Usage: memory-bank search [OPTIONS] <query>
-
-Search indexed conversations using semantic similarity or exact text matching.
-
-MODES:
-  (default)      Combined vector + text search
-  --vector       Vector similarity only (semantic)
-  --text         Exact string matching only (for git SHAs, error codes)
-
-OPTIONS:
-  --after DATE   Only conversations after YYYY-MM-DD
-  --before DATE  Only conversations before YYYY-MM-DD
-  --agent NAME   claude-code, codex, grok, gemini
-  --model ID     Exact model on the recorded response
-  --effort NAME  Recorded effort (e.g. medium)
-  --limit N      Max results (default: 10)
-  --help, -h     Show this help
-
-EXAMPLES:
-  # Semantic search
-  memory-bank search "React Router authentication errors"
-
-  # Find exact string
-  memory-bank search --text "a1b2c3d4e5f6"
-
-  # Time filtering
-  memory-bank search --after 2025-09-01 "refactoring"
-
-  # Combine modes
-  memory-bank search --both "React Router data loading"
-
-  # Multi-concept search (AND - all concepts must match)
-  memory-bank search "React Router" "authentication" "JWT"
-`);
-        process.exit(0);
-    }
-    else if (arg === '--vector') {
-        mode = 'vector';
-    }
-    else if (arg === '--text') {
-        mode = 'text';
-    }
-    else if (arg === '--after') {
-        after = args[++i];
-    }
-    else if (arg === '--before') {
-        before = args[++i];
-    }
-    else if (arg === '--agent' || arg === '--model' || arg === '--effort') {
-        const value = args[++i];
-        if (!value || value.startsWith('--'))
-            throw new Error('Missing value for ' + arg);
-        filters[arg === '--agent' ? 'coding_agent' : arg === '--model' ? 'model' : 'effort'] = value;
-    }
-    else if (arg === '--limit') {
-        limit = parseInt(args[++i]);
+import { closestToConcepts, formatMultiConceptResults, formatResults, searchConversationsDetailed, searchMultipleConcepts } from './search.js';
+import { parseSearchArgs, SEARCH_USAGE } from './search-cli-args.js';
+import { messageOf } from './text.js';
+try {
+    const args = parseSearchArgs(process.argv.slice(2));
+    if (args.kind === 'help') {
+        console.log(SEARCH_USAGE);
     }
     else {
-        // All non-flag args are query terms
-        queries.push(arg);
+        const { queries, mode, limit, after, before, agent, model, effort, includeNoise } = args;
+        const options = { limit, after, before, coding_agent: agent, model, effort, include_noise: includeNoise };
+        if (queries.length > 1) {
+            const results = await searchMultipleConcepts(queries, options);
+            console.log(await formatMultiConceptResults(results, queries, await closestToConcepts(queries, options, results)));
+        }
+        else {
+            const { results, meta } = await searchConversationsDetailed(queries[0], { ...options, mode });
+            console.log(await formatResults(results, meta));
+        }
     }
 }
-if (queries.length === 0) {
-    console.error('Usage: memory-bank search [OPTIONS] <query> [query2] [query3]...');
-    console.error('Try: memory-bank search --help');
+catch (error) {
+    console.error(`Error: ${messageOf(error)}\nUsage: memory-bank search [OPTIONS] <query> [query2] [query3]...\nTry: memory-bank search --help`);
     process.exit(1);
-}
-// Multi-concept search if multiple queries provided
-if (queries.length > 1) {
-    const options = { ...filters, limit, after, before };
-    searchMultipleConcepts(queries, options)
-        .then(async (results) => {
-        console.log(await formatMultiConceptResults(results, queries));
-    })
-        .catch(error => {
-        console.error('Error searching:', error);
-        process.exit(1);
-    });
-}
-else {
-    // Single query - use regular search
-    const options = {
-        ...filters,
-        mode,
-        limit,
-        after,
-        before
-    };
-    searchConversations(queries[0], options)
-        .then(async (results) => {
-        console.log(await formatResults(results));
-    })
-        .catch(error => {
-        console.error('Error searching:', error);
-        process.exit(1);
-    });
 }
