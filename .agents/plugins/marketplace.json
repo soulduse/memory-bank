@@ -1,0 +1,12 @@
+{
+  "name": "memory-bank-dev",
+  "interface": { "displayName": "Memory Bank" },
+  "plugins": [
+    {
+      "name": "memory-bank",
+      "source": { "source": "local", "path": "./codex" },
+      "policy": { "installation": "AVAILABLE", "authentication": "ON_INSTALL" },
+      "category": "Productivity"
+    }
+  ]
+}

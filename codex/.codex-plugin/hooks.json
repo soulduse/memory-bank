@@ -6,7 +6,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "MEMORY_BANK_CLIENT=codex MEMORY_BANK_INJECT_HOOK_BUDGET_MS=8000 bash \"${CLAUDE_PLUGIN_ROOT}/hooks/inject-context.sh\"",
+            "command": "bash \"${CLAUDE_PLUGIN_ROOT}/hooks/inject-context.sh\"",
             "timeout": 8,
             "additionalContextLimit": 1500
           }

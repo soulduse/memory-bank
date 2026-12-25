@@ -1,0 +1,12 @@
+{
+  "mcpServers": {
+    "memory_bank": {
+      "type": "stdio",
+      "command": "node",
+      "args": [
+        "-e",
+        "const f=require('fs'),p=require('path'),l=p.join(require('os').homedir(),'.claude/plugins/installed_plugins.json');let r;try{r=JSON.parse(f.readFileSync(l,'utf8')).plugins['memory-bank@memory-bank-dev'][0].installPath}catch{}if(!r){console.error('memory-bank: the plugin of Claude Code was not found through '+l);process.exit(1)}process.env.CLAUDE_PLUGIN_ROOT=r;import(require('url').pathToFileURL(p.join(r,'cli/mcp-server-wrapper.js')).href).catch(x=>{console.error('memory-bank: '+(x.stack||x));process.exit(1)})"
+      ]
+    }
+  }
+}
