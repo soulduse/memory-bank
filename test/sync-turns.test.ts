@@ -35,6 +35,7 @@ it('each rollout is a file of its own under its session, and is left out for wha
   rollout(3, meta(3), said('user', 'look at the guard'), said('assistant', `it says ${EXCLUSION_MARKERS[0]}`)); // read, not said by the user
   rollout(4, meta(4), said('user', `<environment_context>${EXCLUSION_MARKERS[0]}`), said('user', 'q'), said('assistant', 'private'));
   rollout(5, meta(5, '/w/비밀/secret.app'), said('user', 'q'), said('assistant', 'private'));
+  rollout(6, meta(6, '/var/folders/x/T/codex-imggen-ab12'), said('user', 'generate one image'), said('assistant', 'saved as out.png'));
   sync();
   const expected = [
     [`-w-app/codex-${id(1)}.jsonl`, id(1), 'answer of the parent', 'm-1', 'high', 'codex'],

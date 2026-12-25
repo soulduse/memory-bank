@@ -16,6 +16,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - 답한 모델과 추론 강도(effort)를 `exchanges.model`·`thinking_level` 에 적고, `search` 도구와 `memory-bank search` 에서 `coding_agent`·`model`·`effort`(`--agent`·`--model`·`--effort`)로 거른다. 검색 결과의 머리글과 JSON 에도 나온다. 모르는 값은 짐작하지 않고 비워 둔다.
 - `scripts/sync-turns.mjs` 가 Codex·TeamAI·Grok·Gemini·Antigravity 대화를 보관함에 옮겨 색인한다. 색인은 이제 원본과 같은 길(`indexExchanges`)로 하므로 이 대화들도 구간 검색에 나온다.
 - 하위 에이전트의 Codex 대화를 부모와 다른 파일로 보관한다. 전에는 같은 파일에 번갈아 써서 한쪽이 사라졌다. 세션은 전처럼 부모의 것으로 묶인다.
+- 이미지 생성 스킬이 그림마다 한 번씩 돌리는 `codex exec`(작업 폴더 `codex-imggen-…`)는 가져오지 않는다. 하루 수천 건이고 다시 찾아볼 내용이 없다. 전에 저장한 것은 그대로 둔다.
 - 제외 표식은 사용자가 쓴 글에서만 찾고, 찾으면 그 세션을 추출에서도 뺀다. `OPENAI_API_KEY=…` 처럼 이름 앞에 말이 붙은 자격 증명도 가린다.
 - 포크 1.7.9~1.7.13 의 이어서 임베딩, 도구 호출 id, 설치 잠금, 256KB 상한은 원본의 새 구조가 대신하므로 뺐다.
 

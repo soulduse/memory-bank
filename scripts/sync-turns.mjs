@@ -82,12 +82,15 @@ function updateAnsweredBy(dest, turns) {
     .filter(([model, effort, id]) => stored.has(id) && (stored.get(id).model !== model || stored.get(id).effort !== effort));
   if (changed.length) db.transaction(() => changed.forEach((row) => setAnsweredBy.run(...row))).immediate();
 }
+/** The image-gen skill starts one `codex exec` for each picture, in a folder of its own: thousands a day, and nothing in them to look up. */
+const IMAGE_RUN = /\/codex-imggen-[^/]+$/;
 async function index({ file, reader, agent }) {
   const data = await reader(file);
   // A sub-agent is a file of its own in the archive, or it and its session would take turns in overwriting each other's.
   const own = data?.rolloutId ?? data?.sessionId ?? '';
   if (!/^[a-z0-9_-]{1,128}$/i.test(own) || !path.isAbsolute(data.cwd || '')) return;
   if (exchangeProjectKeys(data.cwd).some((name) => isExcludedProject(name, excluded))) return;
+  if (IMAGE_RUN.test(data.cwd)) return;
   if (isSessionExcluded(db, data.sessionId)) return;
   const text = data.jsonl ?? data.messages.join('\n') + '\n';
   if (!text.includes('"assistant"') && !data.excluded) return;
