@@ -1,3 +1,4 @@
+import { keptElsewhere } from './kept-elsewhere.js';
 import { isNoiseExchange } from './noise.js';
 import { parseConversation } from './parser.js';
 import { LINES_UNAVAILABLE, NO_PASSAGES, PASSAGE_VERSION, passagesOfTurn, storedLines, writePassages } from './passages.js';
@@ -19,7 +20,15 @@ const isDamaged = (db) => db.prepare(`SELECT
     (SELECT count(*) FROM passage_texts) <> (SELECT count(*) FROM passages_fts_docsize)
     OR EXISTS (SELECT 1 FROM passages p LEFT JOIN passage_texts t ON t.id = p.text_id WHERE t.id IS NULL)
     OR (SELECT max(owner) FROM passages) > (SELECT coalesce(max(n), 0) FROM passage_owners)`).pluck().get() === 1;
-export const passageBackfillPending = (db) => isDamaged(db) || [TO_CUT, WITHOUT_LINES, UNUSED_TEXTS].some((rows) => db.prepare(`SELECT 1 ${rows} LIMIT 1`).get() !== undefined);
+/** Whether there is a transcript to look up lines in. One that is kept on another computer is none. */
+function hasTranscriptToRead(db) {
+    const files = db.prepare(`SELECT DISTINCT e.archive_path ${WITHOUT_LINES}`).pluck().iterate();
+    for (const file of files)
+        if (keptElsewhere(file) === null)
+            return true;
+    return false;
+}
+export const passageBackfillPending = (db) => isDamaged(db) || [TO_CUT, UNUSED_TEXTS].some((rows) => db.prepare(`SELECT 1 ${rows} LIMIT 1`).get() !== undefined) || hasTranscriptToRead(db);
 /** `write` for each of the turns that is still there. */
 function forEachTurn(db, ids, write, batches) {
     const read = db.prepare('SELECT id, line_start, user_message, assistant_message, is_sidechain FROM exchanges WHERE id = ?');
@@ -49,6 +58,8 @@ export async function recordPassageLines(db, batches = {}) {
     for (const { path, project } of files) {
         if (batches.stop?.())
             break;
+        if (keptElsewhere(path) !== null)
+            continue; // it is not gone, so this is not the end of it
         result.files++;
         let parsed = [];
         try {

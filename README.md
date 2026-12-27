@@ -387,6 +387,7 @@ export MEMORY_BANK_MAX_EXTRACT_CALLS=12
 # Conversations of other coding agents (absolute folders; or agent-sources.json in
 # conversation-index/ with the same list), and projects that are not indexed at all
 # (names of transcript folders; or exclude.txt there, one in a line)
+# Old conversations can be kept on another computer: see docs/index-maintenance.md
 # export MEMORY_BANK_AGENT_SOURCES='[{"name":"codex","sourceDir":"/path/to/its/conversations"}]'
 # export CONVERSATION_SEARCH_EXCLUDE_PROJECTS=-home-me-private,-home-me-other
 

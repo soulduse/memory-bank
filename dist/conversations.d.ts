@@ -4,6 +4,8 @@ export interface ConversationListing {
         project: string;
         path: string;
     }>;
+    /** Those whose file is on another computer (kept-elsewhere.ts): they are not among the files. */
+    away: string[];
     /** Folders that could not be looked into: what is in them is not known, which is not the same as gone. */
     unreadable: Array<{
         path: string;

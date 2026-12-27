@@ -8,13 +8,16 @@ export declare const statOf: (file: string) => fs.BigIntStats | undefined;
 /** What tells a file from every other one, and from itself before it was changed. Empty when there is none. */
 export declare const identityOf: (stat: fs.BigIntStats | undefined) => string;
 export declare const resolveArchiveFile: (filePath: string) => string | null;
-export declare const archivedIdentity: (filePath: string) => string;
+/** Of the form that is read. What an archived file is known by says `archivedIdentity` (kept-elsewhere.ts). */
+export declare const identityOfForm: (filePath: string) => string;
 export declare const statArchiveFile: (filePath: string) => fs.Stats | null;
 export declare const archiveFileExists: (filePath: string) => boolean;
 /** Both forms: the one that is left would be taken for the file. */
 export declare function removeArchiveFile(filePath: string): void;
-/** Delete the summaries of the conversations of every project, in either form. Returns how many there were. */
-export declare function removeAllSummaries(archiveDir: string): number;
+/** Delete the summaries of the conversations of every project, in either form, but not the ones to `keep`. Returns how many there were. */
+export declare function removeAllSummaries(archiveDir: string, { keep }?: {
+    keep?: ReadonlySet<string>;
+}): number;
 /**
  * How much a compressed file may unpack to. A small one that fills the memory is an attack; a large one is a long
  * session - transcripts shrink to a tenth or so - and who can plant that could plant what it unpacks to as well.

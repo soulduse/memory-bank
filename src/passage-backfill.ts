@@ -1,4 +1,5 @@
 import type Database from 'better-sqlite3';
+import { keptElsewhere } from './kept-elsewhere.js';
 import { isNoiseExchange } from './noise.js';
 import { parseConversation } from './parser.js';
 import { LINES_UNAVAILABLE, NO_PASSAGES, PASSAGE_VERSION, passagesOfTurn, storedLines, writePassages } from './passages.js';
@@ -24,8 +25,15 @@ const isDamaged = (db: Database.Database): boolean => db.prepare(`SELECT
     OR EXISTS (SELECT 1 FROM passages p LEFT JOIN passage_texts t ON t.id = p.text_id WHERE t.id IS NULL)
     OR (SELECT max(owner) FROM passages) > (SELECT coalesce(max(n), 0) FROM passage_owners)`).pluck().get() === 1;
 
+/** Whether there is a transcript to look up lines in. One that is kept on another computer is none. */
+function hasTranscriptToRead(db: Database.Database): boolean {
+  const files = db.prepare(`SELECT DISTINCT e.archive_path ${WITHOUT_LINES}`).pluck().iterate() as IterableIterator<string>;
+  for (const file of files) if (keptElsewhere(file) === null) return true;
+  return false;
+}
+
 export const passageBackfillPending = (db: Database.Database): boolean =>
-  isDamaged(db) || [TO_CUT, WITHOUT_LINES, UNUSED_TEXTS].some((rows) => db.prepare(`SELECT 1 ${rows} LIMIT 1`).get() !== undefined);
+  isDamaged(db) || [TO_CUT, UNUSED_TEXTS].some((rows) => db.prepare(`SELECT 1 ${rows} LIMIT 1`).get() !== undefined) || hasTranscriptToRead(db);
 interface StoredTurn { id: string; line_start: number; user_message: string; assistant_message: string; is_sidechain: number | null }
 
 /** `write` for each of the turns that is still there. */
@@ -67,6 +75,7 @@ export async function recordPassageLines(db: Database.Database, batches: Batches
   const record = db.prepare('UPDATE passage_owners SET answers = ? WHERE exchange_id = ?');
   for (const { path, project } of files) {
     if (batches.stop?.()) break;
+    if (keptElsewhere(path) !== null) continue; // it is not gone, so this is not the end of it
     result.files++;
     let parsed: ConversationExchange[] = [];
     try {

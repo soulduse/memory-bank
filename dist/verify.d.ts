@@ -24,6 +24,7 @@ export declare function archiveOf(db: Database.Database): {
         path: string;
     }[];
     elsewhere: string[];
+    away: string[];
     unreadable: Array<{
         path: string;
         error: string;

@@ -21,9 +21,10 @@ vi.mock('node:fs', async (original) => {
 
 import { archiveConversation } from '../src/archive-copy.js';
 import {
-  archiveChunks, archivedIdentity, archiveTrailingBytes, readArchiveFile, readArchiveLineRange, readResolvedArchiveFile, removeAllSummaries, summaryPathFor,
+  archiveChunks, archiveTrailingBytes, readArchiveFile, readArchiveLineRange, readResolvedArchiveFile, removeAllSummaries, summaryPathFor,
   unpackedLimit,
 } from '../src/archive-io.js';
+import { archivedIdentity } from '../src/kept-elsewhere.js';
 import { archiveLines, FILE_START, lineText, type ArchiveLine, type LinePosition } from '../src/archive-lines.js';
 import { ensureArchiveProgressTable, placeToBegin, recordIndexed } from '../src/archive-progress.js';
 import { EXCLUSION_MARKERS, parseGuarded } from '../src/conversation-guard.js';

@@ -5,6 +5,13 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.11.1] - 2026-12-27
+
+### 포크(soulduse) 추가
+
+- 오래된 대화 원문을 다른 컴퓨터에 둘 수 있다. 보관함에는 지문이 적힌 링크만 남기고, `read` 와 `memory-bank show` 로 그 대화를 열 때만 `originals.json` 에 적힌 서버에서 받아 지문을 대조한다. 최근에 읽은 2GB 는 남겨 둔다. 받아 올 수 없으면 까닭을 말하고, 검색은 그대로 된다.
+- 동기화·`--verify`·`--repair`·`--rebuild` 는 그런 대화를 사라진 것이나 깨진 것으로 보지 않는다. 색인의 기록과 요약을 그대로 두고, 받아 오지도 않는다. 원본이 다시 나타나면 받아서 견준 뒤에 이어 적는다. 자세한 것은 [docs/index-maintenance.md](docs/index-maintenance.md).
+
 ## [1.11.0] - 2026-12-23
 
 대화 검색이 **답이 든 구간을 찾아 그 줄을 보여 주게** 바꾸고, 도구 11개와 명령·환경변수가 하는 일을 그대로 둔 채 코드를 절반으로 줄인 릴리스다. 훅 등록은 열에서 다섯으로 합쳤고 DB 에는 표를 더하기만 했다. 지난 버그와 코드가 말없이 기대던 조건을 모아 하나씩 시험으로 옮겼다([docs/verification/](docs/verification/)).

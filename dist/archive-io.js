@@ -44,7 +44,8 @@ function formToRead(filePath) {
     return plainStat && { file: plain, stat: plainStat };
 }
 export const resolveArchiveFile = (filePath) => formToRead(filePath)?.file ?? null;
-export const archivedIdentity = (filePath) => identityOf(formToRead(filePath)?.stat);
+/** Of the form that is read. What an archived file is known by says `archivedIdentity` (kept-elsewhere.ts). */
+export const identityOfForm = (filePath) => identityOf(formToRead(filePath)?.stat);
 export const statArchiveFile = (filePath) => fs.statSync(resolveArchiveFile(filePath) ?? filePath, { throwIfNoEntry: false }) ?? null;
 export const archiveFileExists = (filePath) => ['', ZST].some((form) => fs.existsSync(canonicalArchiveName(filePath) + form));
 /** Both forms: the one that is left would be taken for the file. */
@@ -52,8 +53,8 @@ export function removeArchiveFile(filePath) {
     for (const file of [filePath, filePath + ZST])
         fs.rmSync(file, { force: true });
 }
-/** Delete the summaries of the conversations of every project, in either form. Returns how many there were. */
-export function removeAllSummaries(archiveDir) {
+/** Delete the summaries of the conversations of every project, in either form, but not the ones to `keep`. Returns how many there were. */
+export function removeAllSummaries(archiveDir, { keep = new Set() } = {}) {
     let removed = 0;
     for (const project of fs.existsSync(archiveDir) ? fs.readdirSync(archiveDir) : []) {
         const folder = path.join(archiveDir, project);
@@ -61,6 +62,8 @@ export function removeAllSummaries(archiveDir) {
             continue;
         for (const entry of fs.readdirSync(folder, { withFileTypes: true })) {
             if (!entry.isFile() || !canonicalArchiveName(entry.name).endsWith('-summary.txt'))
+                continue;
+            if (keep.has(path.join(folder, canonicalArchiveName(entry.name))))
                 continue;
             fs.unlinkSync(path.join(folder, entry.name));
             removed++;

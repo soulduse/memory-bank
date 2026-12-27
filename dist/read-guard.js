@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { resolveArchiveFile } from './archive-io.js';
+import { isFetched } from './kept-elsewhere.js';
 /**
  * Which file the `read` tool may open. Its path comes from a model, which takes text from anywhere, so it is confined
  * to the folders conversations are in. A path outside of them gets one answer whether or not a file is there, or the
@@ -35,7 +36,7 @@ export function resolveReadableConversation(requestedPath, allowedRoots, baseDir
         throw new Error("a relative path cannot be resolved: this session's working directory could not be read — pass the absolute path a search result gave");
     }
     const resolvedPath = path.isAbsolute(requestedPath) ? path.resolve(requestedPath) : path.resolve(baseDir, requestedPath);
-    if (!/\.jsonl(\.zst)?$/.test(resolvedPath))
+    if (!/\.jsonl(\.zst)?$/.test(resolvedPath) && !isFetched(resolvedPath))
         throw new Error('Invalid file type: only .jsonl files are supported');
     // A root that is no absolute path is a mistake in the list of agents' folders, and allows nothing.
     const roots = allowedRoots.filter((root) => typeof root === 'string' && path.isAbsolute(root)).map(realpathOfExisting);

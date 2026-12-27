@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { removeAllSummaries } from './archive-io.js';
+import { removeAllSummaries, summaryPathFor } from './archive-io.js';
 import { putVectorBytes, vectorFormat } from './cleanup-backup.js';
 import { consolidateLockPath } from './consolidate-health.js';
 import { deleteExchanges, ensureExchangeTurnIndex, initDatabase, isExchangeCurrent, pauseForOtherWriters } from './db.js';
@@ -17,11 +17,12 @@ import { archiveOf, ensureTextIndex, readConversations, repair, verify } from '.
  */
 const FACT_LAYER_TABLES = ['facts', 'fact_revisions', 'ontology_domains', 'ontology_categories', 'ontology_relations', 'extraction_log'];
 export const backupFactLayer = (db, file) => writeRowBackup(db, file, FACT_LAYER_TABLES.map((table) => ({ table, select: `SELECT * FROM main.${table}` })));
-/** `unlisted`: the files of exchanges that are not among the conversations. */
-function describeRebuild(db, conversations, unlisted) {
+/** `unlisted`: the files of exchanges that are not among the conversations. `away`: those kept on another computer, whose rows stay. */
+function describeRebuild(db, conversations, unlisted, away) {
     const count = (rows, ...params) => db.prepare(`SELECT count(*) FROM ${rows}`).pluck().get(...params);
     const tagged = count(`facts WHERE tags IS NOT NULL AND tags NOT IN ('', '[]')`);
-    const exchanges = count('exchanges');
+    const stays = count(`exchanges WHERE archive_path ${IN_LIST}`, JSON.stringify(away));
+    const exchanges = count('exchanges') - stays;
     const lost = count(`exchanges WHERE archive_path ${IN_LIST}`, JSON.stringify(unlisted));
     return [
         `Preserved: ${count('facts')} facts (${count('facts WHERE is_active = 1')} active, ${tagged} tagged), ${count('ontology_relations')} relations, `
@@ -32,6 +33,7 @@ function describeRebuild(db, conversations, unlisted) {
             + `${exchanges} cleared exchanges are indexed from them and can be re-created`,
         `  (fewer when today's indexing rules skip some of them: agent warm-up turns, observer sessions and the plugin's own worker prompts are not indexed again)`,
         `Cleared and NOT re-created (file not among them): ${lost} exchanges from ${unlisted.length} file(s)`,
+        ...(away.length > 0 ? [`Left as they are: ${stays} exchanges of ${away.length} conversation(s) kept on another computer`] : []),
     ];
 }
 /** Nothing was changed: the rebuild was not confirmed or cannot begin now, or it would lose exchanges and nobody has said that they may go. */
@@ -80,12 +82,14 @@ const recallTurn = (db, id, format) => db.transaction(() => {
     return true;
 }).immediate();
 /** What becomes of each noted turn: its row is made again from its file, maybe under another id, or it is lost. */
-function judgeTurns(db, conversations) {
+function judgeTurns(db, conversations, away) {
     const fileAt = new Map(conversations.flatMap((conversation) => [conversation.path, ...conversation.alsoAt].map((file) => [file, conversation])));
     const turns = db.prepare('SELECT id, file, first, last FROM temp.old_turns').all();
     const again = [];
     const moved = new Map();
     const lost = turns.filter(({ id, file, first, last }) => {
+        if (away.has(file))
+            return false; // nor is it made again: its row stays
         const conversation = fileAt.get(file);
         if (!conversation || conversation.error !== undefined || conversation.excluded || last > conversation.lastLine)
             return true;
@@ -133,8 +137,9 @@ export async function rebuildConversationIndex({ yes = false, allowIndexLoss = f
     const db = initDatabase();
     let release;
     try {
-        const { files, elsewhere } = archiveOf(db);
-        for (const line of describeRebuild(db, files.length, elsewhere))
+        const { files, elsewhere, away } = archiveOf(db);
+        const isAway = new Set(away);
+        for (const line of describeRebuild(db, files.length, elsewhere.filter((file) => !isAway.has(file)), away))
             console.log(line);
         if (!yes)
             throw new RebuildNotConfirmedError('rebuild not confirmed — nothing was changed. Pass --yes to go ahead.');
@@ -148,7 +153,7 @@ export async function rebuildConversationIndex({ yes = false, allowIndexLoss = f
             if (error !== undefined)
                 console.log(`  cannot be read to the end: ${file} (${error})`);
         noteTurns(db);
-        const { again, moved, lost, damaged } = judgeTurns(db, conversations);
+        const { again, moved, lost, damaged } = judgeTurns(db, conversations, isAway);
         if (lost.length > 0 && !allowIndexLoss)
             throw new RebuildWouldLoseIndexError(files.length, lost, damaged);
         const factFile = newBackupPath('pre-rebuild-facts');
@@ -182,7 +187,7 @@ export async function rebuildConversationIndex({ yes = false, allowIndexLoss = f
             } });
         console.log(`Cleared ${cleared.exchanges} exchanges and ${cleared.toolCalls} tool calls`);
         if (resetSummaries)
-            console.log(`Deleted ${removeAllSummaries(getArchiveDir())} summary files (--reset-summaries)`);
+            console.log(`Deleted ${removeAllSummaries(getArchiveDir(), { keep: new Set(away.map(summaryPathFor)) })} summary files (--reset-summaries)`);
         console.log('Re-indexing all archived conversations...');
         const { fillVectors } = await import('./index-exchanges.js');
         const issues = await verify(db);

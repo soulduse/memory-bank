@@ -1,5 +1,6 @@
-import { archivedIdentity, resolveArchiveFile } from './archive-io.js';
+import { resolveArchiveFile } from './archive-io.js';
 import { FILE_START } from './archive-lines.js';
+import { archivedIdentity } from './kept-elsewhere.js';
 import { columnsOf } from './sql.js';
 /**
  * What the index says about each archived conversation: which state of its source it holds in full, and where the next

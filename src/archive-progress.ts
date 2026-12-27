@@ -1,6 +1,7 @@
 import type Database from 'better-sqlite3';
-import { archivedIdentity, resolveArchiveFile } from './archive-io.js';
+import { resolveArchiveFile } from './archive-io.js';
 import { FILE_START, type LinePosition } from './archive-lines.js';
+import { archivedIdentity } from './kept-elsewhere.js';
 import { columnsOf } from './sql.js';
 import type { ConversationExchange } from './types.js';
 

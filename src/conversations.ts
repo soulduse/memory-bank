@@ -1,12 +1,15 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { canonicalArchiveName } from './archive-io.js';
+import { digestInLink } from './kept-elsewhere.js';
 import { getExcludedProjects, isExcludedProject } from './paths.js';
 import { messageOf } from './text.js';
 
 export interface ConversationListing {
   /** The project is the folder directly under the root. A compressed file is listed under its plain name. */
   files: Array<{ project: string; path: string }>;
+  /** Those whose file is on another computer (kept-elsewhere.ts): they are not among the files. */
+  away: string[];
   /** Folders that could not be looked into: what is in them is not known, which is not the same as gone. */
   unreadable: Array<{ path: string; error: string }>;
   excluded: string[];
@@ -28,7 +31,7 @@ const isTemporary = (entry: Entry): boolean =>
  * same set of files. A root that does not exist holds nothing. `only`: look for this one file, and not into other folders.
  */
 export function listConversations(root: string, excludedProjects: readonly string[] = getExcludedProjects(), only?: string): ConversationListing {
-  const listing: ConversationListing = { files: [], unreadable: [], excluded: [], temporary: [] };
+  const listing: ConversationListing = { files: [], away: [], unreadable: [], excluded: [], temporary: [] };
   /** What `look` finds, or `nothing` when it fails, which is reported. */
   const reported = <T>(dir: string, nothing: T, look: () => T): T => {
     try {
@@ -50,8 +53,11 @@ export function listConversations(root: string, excludedProjects: readonly strin
   const list = (project: string, dir: string, ofSubagents: boolean): void => {
     const entries = entriesOf(dir);
     const names = entries.filter(({ name }) => /\.jsonl(\.zst)?$/.test(name) && !(ofSubagents && name.startsWith('journal.')));
-    const files = names.filter((entry) => !entry.isDirectory()).map((entry) => path.join(dir, canonicalArchiveName(entry.name)));
-    for (const file of new Set(files)) listing.files.push({ project, path: file });
+    const isLinkOnly = (entry: Entry): boolean => entry.isSymbolicLink() && digestInLink(path.join(dir, entry.name)) !== null;
+    const pathsOf = (found: Entry[]): Set<string> => new Set(found.map((entry) => path.join(dir, canonicalArchiveName(entry.name))));
+    const files = pathsOf(names.filter((entry) => !entry.isDirectory() && !isLinkOnly(entry)));
+    for (const file of files) listing.files.push({ project, path: file });
+    for (const file of pathsOf(names.filter(isLinkOnly))) if (!files.has(file)) listing.away.push(file);
     for (const entry of entries) {
       const folder = path.join(dir, entry.name);
       if (isTemporary(entry)) listing.temporary.push(folder);

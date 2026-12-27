@@ -13,6 +13,7 @@ import { addFactTags, findFactsByTags, listTags, removeFactTags, setFactTags } f
 import { saidOn } from './fact-text.js';
 import { formatCrossProjectInsights, formatFactSearch, formatFactTrace, formatGraphExploration, formatGraphStats } from './facts-tool.js';
 import { formatOntologyBrowse, ONTOLOGY_MAX_CATEGORIES, ONTOLOGY_MAX_OUTPUT_CHARS } from './ontology-browse.js';
+import { bringBack } from './kept-elsewhere.js';
 import { getAgentSources, getArchiveDir } from './paths.js';
 import { ownVersion } from './proc.js';
 import { ACCESS_DENIED_MESSAGE, resolveReadableConversation } from './read-guard.js';
@@ -155,6 +156,7 @@ const TOOLS: Tool[] = [
       full: z.boolean().default(false).describe('Show tool inputs and results whole instead of clipping each'),
     }).strict(),
     run: async ({ path: requested, ...range }, ctx) => {
+      await bringBack(path.resolve(ctx.cwd ?? '/', requested));
       const roots = [getArchiveDir(), path.join(os.homedir(), '.claude', 'projects'), ...getAgentSources().map((s) => s.sourceDir)];
       const file = resolveReadTarget(requested, roots, ctx.cwd);
       return { text: await readConversationRange(file, { ...range, locale: ctx.locale }) };

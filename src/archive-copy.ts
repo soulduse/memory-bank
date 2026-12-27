@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import { archiveChunks, identityOf, readAt, resolveArchiveFile, statOf } from './archive-io.js';
+import { archivedIdentity, bringBack, keptElsewhere } from './kept-elsewhere.js';
 import { takeLock } from './pid-lock.js';
 
 /** Copying conversations into the archive: what was archived once is never lost, whatever becomes of its source. */
@@ -123,12 +124,15 @@ export async function archiveConversation(source: string, wanted: string, taken:
   for (let n = 1; ; n++) {
     const file = n === 1 ? wanted : wanted.replace(/\.jsonl$/, `.${n}.jsonl`);
     if (taken.has(file)) continue;
+    await bringBack(file); // what is kept on another computer counts as well
     const forms = formsOf(file);
     const form = resolveArchiveFile(file);
+    // Another process has let go of it just now. Without it nobody can tell whether the source has all that it has.
+    if (form === null && keptElsewhere(file) !== null) throw new Error('Conversation or archive changed during copy. Retry sync.');
     const isPlain = form === file;
     const held = form === null ? null : isPlain ? edgesOf(form, size) : await edgesOfPacked(form, size);
     if (held && !holds(source, held)) continue;
-    const before = identityOf(forms[isPlain ? 1 : 0]);
+    const before = keptElsewhere(file) === null ? identityOf(forms[isPlain ? 1 : 0]) : archivedIdentity(file);
     if (held?.length === size && !held.isBroken) return { file, source: identityOf(stat), archived: before, before, copied: false };
     if (tries === 0) throw new Error('Conversation or archive changed during copy. Retry sync.');
     const lock = takeLock(`${file}.publish.lock`);

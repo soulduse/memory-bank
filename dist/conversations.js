@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { canonicalArchiveName } from './archive-io.js';
+import { digestInLink } from './kept-elsewhere.js';
 import { getExcludedProjects, isExcludedProject } from './paths.js';
 import { messageOf } from './text.js';
 /** The names that this version gives them, and versions up to 1.10. */
@@ -14,7 +15,7 @@ const isTemporary = (entry) => (entry.isDirectory() ? /^\.mb-stage-/ : /\.jsonl\
  * same set of files. A root that does not exist holds nothing. `only`: look for this one file, and not into other folders.
  */
 export function listConversations(root, excludedProjects = getExcludedProjects(), only) {
-    const listing = { files: [], unreadable: [], excluded: [], temporary: [] };
+    const listing = { files: [], away: [], unreadable: [], excluded: [], temporary: [] };
     /** What `look` finds, or `nothing` when it fails, which is reported. */
     const reported = (dir, nothing, look) => {
         try {
@@ -36,9 +37,14 @@ export function listConversations(root, excludedProjects = getExcludedProjects()
     const list = (project, dir, ofSubagents) => {
         const entries = entriesOf(dir);
         const names = entries.filter(({ name }) => /\.jsonl(\.zst)?$/.test(name) && !(ofSubagents && name.startsWith('journal.')));
-        const files = names.filter((entry) => !entry.isDirectory()).map((entry) => path.join(dir, canonicalArchiveName(entry.name)));
-        for (const file of new Set(files))
+        const isLinkOnly = (entry) => entry.isSymbolicLink() && digestInLink(path.join(dir, entry.name)) !== null;
+        const pathsOf = (found) => new Set(found.map((entry) => path.join(dir, canonicalArchiveName(entry.name))));
+        const files = pathsOf(names.filter((entry) => !entry.isDirectory() && !isLinkOnly(entry)));
+        for (const file of files)
             listing.files.push({ project, path: file });
+        for (const file of pathsOf(names.filter(isLinkOnly)))
+            if (!files.has(file))
+                listing.away.push(file);
         for (const entry of entries) {
             const folder = path.join(dir, entry.name);
             if (isTemporary(entry))

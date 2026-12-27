@@ -1,5 +1,7 @@
+import path from 'node:path';
 import { parseArgs } from 'node:util';
 import { readArchiveFile } from './archive-io.js';
+import { bringBack } from './kept-elsewhere.js';
 import { formatConversationAsHTML, formatConversationAsMarkdown } from './show.js';
 import { messageOf } from './text.js';
 const USAGE = `
@@ -35,6 +37,7 @@ try {
             throw new Error('No file specified');
         if (!Object.hasOwn(FORMATS, format))
             throw new Error(`--format must be markdown or html (got ${JSON.stringify(format)})`);
+        await bringBack(path.resolve(file));
         console.log(FORMATS[format](readArchiveFile(file)));
     }
 }

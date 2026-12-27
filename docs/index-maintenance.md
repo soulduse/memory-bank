@@ -50,6 +50,21 @@ from then on: the conversation is not indexed, summarized or extracted from any
 more. What was made of it before - its rows, its summary, the facts drawn from
 it - stays until a command deletes it that has a flag of its own for that.
 
+Conversations that are **kept on another computer** are in none of the lists
+either: how many there are is said above the results. In the place of such a
+file is a link, `x.jsonl.zst` -> `../.originals/<sha256 of the .zst file>.zst`,
+which leads to nothing until somebody opens the conversation. `read` and
+`memory-bank show` then fetch the file from the server that
+`conversation-index/originals.json` names -
+`{"url": "http://…", "tokenFile": "/path"}`, asked for
+`GET <url>/originals/<sha256>` with that token - and keep the last 2 GB of what
+was read. Its rows and its summary stay as they are through every command here,
+`--rebuild` and `--reset-summaries` included, for nothing here could make them
+again without the file.
+Memory Bank only follows the links. Moving the files away and making the links
+is up to a job of your own, which also sets `archive_progress.archived` of
+those paths to an empty text: that says that nothing about them can change.
+
 One more line can appear above the results, and it is not a finding:
 
 ```

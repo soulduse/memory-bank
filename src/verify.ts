@@ -133,8 +133,9 @@ function isGone(file: string): boolean {
 }
 
 export async function verify(db: Database.Database) {
-  const { files, elsewhere, excluded, unreadable } = archiveOf(db);
+  const { files, elsewhere, away, excluded, unreadable } = archiveOf(db);
   for (const project of excluded) console.log(`\nSkipping excluded project: ${project}`);
+  if (away.length > 0) console.log(`Not looked at, for they are kept on another computer: ${away.length} conversations.`);
   const conversations = await readConversations(db, files, (count) => { if (count % 100 === 0) console.log(`  Checked ${count} conversations...`); });
   console.log(`Verified ${conversations.length} conversations.`);
   const trailingBytes = conversations.map((conversation) => conversation.trailingBytes).filter((bytes) => bytes > 0).sort((a, b) => a - b);
