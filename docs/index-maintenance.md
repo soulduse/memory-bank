@@ -67,6 +67,24 @@ Memory Bank only follows the links. Moving the files away and making the links
 is up to a job of your own, which also sets `archive_progress.archived` of
 those paths to an empty text: that says that nothing about them can change.
 
+The same computer can **answer questions from a copy of the index**, for when this
+one is busy: say `"search": true` in that file. `search`, `search_facts`,
+`trace_fact`, `cross_project_insights`, `explore_graph` and the facts of a prompt
+then ask it first. The index here stays the one that is written to, and it
+answers whatever the other computer does not answer within 5 seconds (1.2 for a
+prompt), or answers from a copy that is more than a day old. After a failure
+nobody asks for a minute. A search with `after` on or behind the day of the copy,
+a search by tags, `read` and the tools that write are always done here. An answer
+from the copy ends with a line that says when the copy was made.
+Making the copy and serving it is up to a program of your own. It runs this
+package on the copy with `MEMORY_BANK_DB_PATH` set, and answers with the time of
+the copy in a header `x-copy-of`:
+`POST <url>/mcp` is a stateless MCP tool call, with the working directory in
+`x-session-cwd` and, for `tellHome()` of `dist/project-family.js`, the repository
+of the folder in `x-session-home`. `POST <url>/inject` gets
+`{"query", "project", "folder", "home"}` and answers with the `selection` and the
+`embed_ms` that `selectHere()` of `dist/inject-core.js` returns.
+
 One more line can appear above the results, and it is not a finding:
 
 ```

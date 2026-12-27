@@ -5,6 +5,14 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.12.0] - 2026-12-27
+
+### 포크(soulduse) 추가
+
+- 검색과 질문에 딸려 보여 주는 기억을 다른 컴퓨터에 둔 색인 복사본에서 먼저 찾을 수 있다. `originals.json` 에 `"search": true` 를 적으면 켜진다. 색인은 지금처럼 이 컴퓨터 것이 원본이고, 다른 컴퓨터가 5초(질문에 딸린 기억은 1.2초) 안에 답하지 않거나 복사본이 하루보다 오래됐으면 여기서 찾는다. 실패한 뒤 1분은 묻지 않는다.
+- 복사본에서 온 답에는 언제 것인지가 붙는다. 그날 이후만 찾는 검색(`after`), 꼬리표로 찾는 것, 쓰는 도구, `read` 는 늘 여기서 한다.
+- 기록 `inject-context.jsonl` 에 복사본에서 찾았는지(`elsewhere`)가 남는다. 자세한 것은 [docs/index-maintenance.md](docs/index-maintenance.md).
+
 ## [1.11.2] - 2026-12-27
 
 ### 포크(soulduse) 고침

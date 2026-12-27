@@ -1,3 +1,4 @@
+import { selectElsewhere } from './asked-elsewhere.js';
 import { generateEmbedding, queryBaseline } from './embeddings.js';
 import { factTextKey } from './fact-text.js';
 import { hostSkipReason } from './inject-host-skip.js';
@@ -24,6 +25,15 @@ export interface InjectResult {
   failed?: boolean;
 }
 
+/** The facts near a prompt in the index of this process. A server that answers for another computer calls it too. */
+export async function selectHere(query: string, project: string) {
+  const began = Date.now();
+  const embedding = await generateEmbedding(query, 'query');
+  const baseline = await queryBaseline(embedding);
+  const embed_ms = Date.now() - began;
+  return { selection: selectInjectFacts(getSearchDb(), embedding, baseline, project, PRODUCTION_SELECT_OPTIONS), embed_ms, embedding };
+}
+
 /** What to show with a prompt: facts near it that the session does not know yet. */
 export async function computeInjectResult(
   userPrompt: string, project: string, via: 'daemon' | 'fallback', sessionId?: string, meta: InjectRequestMeta = {},
@@ -43,12 +53,11 @@ export async function computeInjectResult(
   if (query === null || skip !== null) return end('skipped', { reason: skip ?? undefined });
   if (query.length !== userPrompt.length) entry.query_len = query.length;
   try {
-    const embedding = await generateEmbedding(query, 'query');
-    const baseline = await queryBaseline(embedding);
-    entry.embed_ms = Date.now() - began;
-    const db = getSearchDb();
-    const selection = selectInjectFacts(db, embedding, baseline, project, PRODUCTION_SELECT_OPTIONS);
+    const detectsRepeats = process.env.MEMORY_BANK_REPEAT_DETECT === '1'; // it needs the vector, and all turns
+    const elsewhere = detectsRepeats ? null : await selectElsewhere(query, project);
+    const { selection, embed_ms, embedding } = elsewhere ? { ...elsewhere, embedding: undefined } : await selectHere(query, project);
     Object.assign(entry, selection.timings, {
+      embed_ms, elsewhere: elsewhere !== null || undefined,
       candidates: selection.candidates, injected: 0,
       search_truncated: selection.searchTruncated || undefined,
       top_margins: selection.topMargins.map((margin) => Math.round(margin * 1000) / 1000),
@@ -70,10 +79,10 @@ export async function computeInjectResult(
 
     const { lines, shown } = formatInjectBlock(fresh);
     const injected = fresh.slice(0, shown);
-    if (process.env.MEMORY_BANK_REPEAT_DETECT === '1' && Date.now() - began < REPEAT_ELAPSED_BUDGET_MS) {
+    if (detectsRepeats && Date.now() - began < REPEAT_ELAPSED_BUDGET_MS) {
       const started = Date.now();
       try {
-        const repeats = formatRepeatContext(await detectRepeat(query, project, 2, 0.85, { embedding, db }));
+        const repeats = formatRepeatContext(await detectRepeat(query, project, 2, 0.85, { embedding, db: getSearchDb() }));
         if (repeats) lines.push('', repeats);
       } catch { /* the facts are shown without it */ }
       entry.repeat_ms = Date.now() - started;

@@ -9,6 +9,8 @@ export declare function privateDir(dir: string): string;
 export declare const getIndexDir: () => string;
 export declare const getArchiveDir: () => string;
 export declare const getDbPath: () => string;
+/** Whether the index is the usual one of this computer, and not one that was named for a while or that a server answers from. */
+export declare const isUsualDb: () => boolean;
 /** Where Claude Code keeps its transcripts. */
 export declare const getProjectsDir: () => string;
 /** A coding agent, and the folder that has its conversations. */

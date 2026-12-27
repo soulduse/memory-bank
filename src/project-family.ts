@@ -81,7 +81,7 @@ function repositoryBehind(folder: string): string | null {
 }
 
 /** The work tree a folder is in, and the folder of its repository, which for a linked worktree is another one. */
-interface Home { top: string; repository: string }
+export interface Home { top: string; repository: string }
 function findHome(folder: string): Home | null {
   for (let dir = folder; ; dir = path.dirname(dir)) {
     if (!isFolder(dir)) return null;
@@ -106,14 +106,27 @@ function findHome(folder: string): Home | null {
 const KEPT_MS = 60_000; // configurable-ok: a server outlives a folder, whose path can become another repository
 const KEPT = 256; // configurable-ok
 const homes = new Map<string, { home: Home | null; at: number }>();
-function homeOf(folder: string): Home | null {
+export function homeOf(folder: string): Home | null {
   if (path.sep !== '/' || !path.isAbsolute(folder) || folder.split('/').includes('..')) return null;
   const known = homes.get(folder);
   if (known && Math.abs(Date.now() - known.at) < KEPT_MS) return known.home;
-  const home = findHome(path.resolve('/', folder));
+  return remember(folder, findHome(path.resolve('/', folder)));
+}
+function remember(folder: string, home: Home | null): Home | null {
   if (homes.size >= KEPT) homes.clear();
   homes.set(folder, { home, at: Date.now() });
   return home;
+}
+/**
+ * For a server that answers another computer (asked-elsewhere.ts): what that one sees on its disk of the folder it
+ * asks for, `{ folder, home }`. The folder can be newer than all this server was told of that disk.
+ */
+export function tellHome(said: unknown): void {
+  const { folder, home } = (said ?? {}) as { folder?: unknown; home?: Partial<Home> | null };
+  const isPath = (value: unknown): value is string => typeof value === 'string' && path.isAbsolute(value) && value.length <= 4096;
+  if (!isPath(folder) || home === undefined) return;
+  if (home === null) remember(folder, null);
+  else if (isPath(home.top) && isPath(home.repository)) remember(folder, { top: home.top, repository: home.repository });
 }
 /** For tests: what is known of folders is kept for a minute. */
 export const clearRepoRootCache = (): void => homes.clear();

@@ -777,5 +777,13 @@
     "source": "src/shared-identity.ts",
     "from": "if (!digests.has(state)) digests.set",
     "to": "digests.set"
-  }
+  },
+  {"id": "elsewhere-is-asked-of-another-index", "bugs": ["I-away-003"], "test": "test/asked-elsewhere.test.ts", "name": "another index is asked for", "source": "src/asked-elsewhere.ts", "from": "isUsualDb() && ", "to": ""},
+  {"id": "elsewhere-is-asked-without-rest", "bugs": ["I-away-003"], "test": "test/asked-elsewhere.test.ts", "name": "lets it rest for a minute", "source": "src/asked-elsewhere.ts", "from": "    restsUntil = Date.now() + REST_MS;\n", "to": ""},
+  {"id": "elsewhere-has-any-copy", "bugs": ["I-away-003"], "test": "test/asked-elsewhere.test.ts", "name": "has an old copy", "source": "src/asked-elsewhere.ts", "from": "< OLDEST_COPY_MS)", "to": "< Infinity)"},
+  {"id": "elsewhere-knows-of-today", "bugs": ["I-away-003"], "test": "test/asked-elsewhere.test.ts", "name": "newer than the copy", "source": "src/asked-elsewhere.ts", "from": "args.after >= dayOf(copyOf ?? new Date())", "to": "args.after > '9999'"},
+  {"id": "elsewhere-knows-the-tags", "bugs": ["I-away-003"], "test": "test/asked-elsewhere.test.ts", "name": "looks for a tag", "source": "src/asked-elsewhere.ts", "from": " || args.tags !== undefined", "to": ""},
+  {"id": "elsewhere-fails-for-the-caller", "bugs": ["I-away-003"], "test": "test/asked-elsewhere.test.ts", "name": "fails at the question", "source": "src/asked-elsewhere.ts", "from": "said.result.isError ? null : ", "to": ""},
+  {"id": "elsewhere-sends-anything", "bugs": ["I-away-003"], "test": "test/asked-elsewhere.test.ts", "name": "a fact without its sentence", "source": "src/asked-elsewhere.ts", "from": "typeof line?.fact?.id === 'string' && typeof line.fact.fact === 'string'", "to": "typeof line?.fact?.id === 'string'"},
+  {"id": "elsewhere-does-not-know-the-folder", "bugs": ["I-away-003"], "test": "test/asked-elsewhere.test.ts", "name": "sees the family of a folder", "source": "src/project-family.ts", "from": "remember(folder, { top: home.top, repository: home.repository });", "to": "remember(folder, null);"}
 ]

@@ -9,6 +9,17 @@
  */
 /** Where worktrees are put inside a repository. */
 export declare const WORKTREE_CONTAINERS: readonly string[];
+/** The work tree a folder is in, and the folder of its repository, which for a linked worktree is another one. */
+export interface Home {
+    top: string;
+    repository: string;
+}
+export declare function homeOf(folder: string): Home | null;
+/**
+ * For a server that answers another computer (asked-elsewhere.ts): what that one sees on its disk of the folder it
+ * asks for, `{ folder, home }`. The folder can be newer than all this server was told of that disk.
+ */
+export declare function tellHome(said: unknown): void;
 /** For tests: what is known of folders is kept for a minute. */
 export declare const clearRepoRootCache: () => void;
 /** The work tree `cwd` is in, then the repository it was made from if that is another folder; none without a repository. */

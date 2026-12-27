@@ -18,6 +18,8 @@ export function privateDir(dir) {
 export const getIndexDir = () => privateDir(indexDirOf(process.env));
 export const getArchiveDir = () => privateDir(process.env.TEST_ARCHIVE_DIR || path.join(superpowersDirOf(process.env), 'conversation-archive'));
 export const getDbPath = () => process.env.MEMORY_BANK_DB_PATH || process.env.TEST_DB_PATH || path.join(getIndexDir(), 'db.sqlite');
+/** Whether the index is the usual one of this computer, and not one that was named for a while or that a server answers from. */
+export const isUsualDb = () => !process.env.MEMORY_BANK_DB_PATH && !process.env.TEST_DB_PATH;
 /** Where Claude Code keeps its transcripts. */
 export const getProjectsDir = () => process.env.TEST_PROJECTS_DIR || path.join(os.homedir(), '.claude', 'projects');
 const told = new Set();

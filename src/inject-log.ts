@@ -21,6 +21,8 @@ export interface InjectLogEntry extends Partial<Record<Label, string>>, Partial<
   via?: 'daemon' | 'fallback' | 'client' | 'session-start';
   client_impl?: 'native' | 'node';
   has_session?: boolean;
+  /** The facts were looked for in the copy of the index on another computer (asked-elsewhere.ts). */
+  elsewhere?: true;
   /** There may be nearer facts than the ones that were looked at. */
   search_truncated?: boolean;
   /** How far each candidate is above the baseline, nearest first. */

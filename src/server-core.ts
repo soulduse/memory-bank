@@ -8,6 +8,7 @@ import type Database from 'better-sqlite3';
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { CallToolRequestSchema, ListToolsRequestSchema, type CallToolRequest } from '@modelcontextprotocol/sdk/types.js';
 import { z } from 'zod';
+import { askElsewhere } from './asked-elsewhere.js';
 import { generateEmbedding, initEmbeddings } from './embeddings.js';
 import { addFactTags, findFactsByTags, listTags, removeFactTags, setFactTags } from './fact-tags.js';
 import { saidOn } from './fact-text.js';
@@ -406,7 +407,10 @@ async function handleCallTool(ctx: SessionContext, request: CallToolRequest) {
   try {
     const called = TOOLS.find((t) => t.name === name);
     if (!called) throw new Error(`Unknown tool: ${name}`);
-    const { text, isError } = await called.run(called.input.parse(args), ctx);
+    const checked = called.input.parse(args);
+    const elsewhere = await askElsewhere(name, args, ctx);
+    if (elsewhere) return elsewhere;
+    const { text, isError } = await called.run(checked, ctx);
     return { content: [{ type: 'text', text: args.response_format === 'json' ? text : fitted(text) }], ...(isError ? { isError } : {}) };
   } catch (error) {
     return { content: [{ type: 'text', text: fitted(`Error: ${messageOf(error)}`) }], isError: true };
