@@ -5,6 +5,12 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.11.2] - 2026-12-27
+
+### 포크(soulduse) 고침
+
+- 다른 컴퓨터에 둔 원문을 받을 때(1.11.1): 다른 컴퓨터의 `http` 주소는 열쇠가 길에서 보일 수 있어 거절한다. VPN 처럼 길 자체가 암호화돼 있으면 `originals.json` 에 `"allowHttp": true` 를 적는다. 열쇠 파일이나 주소가 잘못됐을 때의 글에 열쇠가 섞이지 않는다. 2GB 를 넘게 보내오면 받기를 멈춘다.
+
 ## [1.11.1] - 2026-12-27
 
 ### 포크(soulduse) 추가

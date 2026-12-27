@@ -56,9 +56,11 @@ file is a link, `x.jsonl.zst` -> `../.originals/<sha256 of the .zst file>.zst`,
 which leads to nothing until somebody opens the conversation. `read` and
 `memory-bank show` then fetch the file from the server that
 `conversation-index/originals.json` names -
-`{"url": "http://…", "tokenFile": "/path"}`, asked for
+`{"url": "https://…", "tokenFile": "/path"}`, asked for
 `GET <url>/originals/<sha256>` with that token - and keep the last 2 GB of what
-was read. Its rows and its summary stay as they are through every command here,
+was read. An `http` address of another computer is refused, for the token could be
+read on the way. Say `"allowHttp": true` if the way is encrypted by itself, as
+through a VPN. Its rows and its summary stay as they are through every command here,
 `--rebuild` and `--reset-summaries` included, for nothing here could make them
 again without the file.
 Memory Bank only follows the links. Moving the files away and making the links

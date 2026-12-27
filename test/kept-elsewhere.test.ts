@@ -2,7 +2,7 @@
  * Conversations whose file is on another computer (src/kept-elsewhere.ts): who opens one has it fetched, and nothing
  * that goes through the archive takes them for gone, for broken, or for new.
  */
-import { createHash } from 'node:crypto';
+import { createHash, Hash } from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
@@ -24,7 +24,7 @@ import { machine, putFile, runNode, type Machine } from './kit/world.js';
 vi.mock('../src/embeddings.js', () => import('./kit/embeddings.js'));
 vi.mock('../src/summarizer.js', async (real) => ({ ...(await real<object>()), summarizeConversation: async () => 'a summary' }));
 
-const TOKEN = 'a token of this test';
+const TOKEN = 'a-token-of-this-test';
 const said = (n: number): string => line('user', `question ${n}`) + line('assistant', `answer ${n}`);
 let m: Machine;
 let server: http.Server;
@@ -103,6 +103,7 @@ describe('who opens a conversation', () => {
       [(res) => { res.writeHead(503).end(); }, /it answered 503/],
       [(res) => { res.writeHead(302, { location: '/elsewhere' }).end(); }, /cannot be reached now/],
       [(res) => { res.writeHead(200, { 'content-length': '9999' }).write('begins'); setTimeout(() => res.destroy(), 20); }, /cannot be reached now/],
+      [(res) => { res.writeHead(200, { 'content-length': String(3e9) }).write('begins'); }, /it sends more than the 2 GB/],
       [() => { /* says nothing */ }, /no answer within 3 s/],
     ];
     for (const [way, why] of refusals) {
@@ -114,6 +115,52 @@ describe('who opens a conversation', () => {
     expect(await read(file)).toMatch(/kept on another computer, which cannot be reached now.*Search goes on without it/);
     fs.rmSync(path.join(m.index, 'originals.json'));
     await expect(bringBack(file)).rejects.toThrow(/originals\.json should say/);
+  });
+
+  it('stops a file that is too long, whatever its length was said to be', async () => {
+    const file = await oldConversation();
+    sendAway(file);
+    const chunks = (async function* () { for (const length of [1.5e9, 1.5e9, 1.5e9]) yield { length }; })();
+    const write = vi.spyOn(fs, 'writeSync').mockImplementation(((_: number, chunk: { length: number }, from: number) => chunk.length - from) as never);
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue({ ok: true, headers: new Headers(), body: chunks } as never);
+    vi.spyOn(Hash.prototype, 'update').mockReturnThis();
+    await expect(bringBack(file)).rejects.toThrow(/it sends more than the 2 GB/);
+    expect(write).toHaveBeenCalledTimes(1);
+    vi.restoreAllMocks();
+    expect(hereNow()).toEqual([]);
+  });
+
+  it('sends the token to nobody who should not have it, and never says it', async () => {
+    const file = await oldConversation();
+    sendAway(file);
+    const settings = path.join(m.index, 'originals.json');
+    const tokenFile = path.join(m.dir, 'token');
+    const reach = vi.spyOn(globalThis, 'fetch').mockRejectedValue(new Error('not here'));
+    const say = (more: object): void => fs.writeFileSync(settings, JSON.stringify({ tokenFile, ...more }));
+    for (const url of ['http://192.0.2.1:1', 'http://127.0.0.1.example.com', 'http://localhost.example.com']) {
+      say({ url });
+      await expect(bringBack(file)).rejects.toThrow(/http address/);
+      say({ url, allowHttp: 'yes' });
+      await expect(bringBack(file)).rejects.toThrow(/http address/);
+    }
+    for (const url of ['https://name:hidden@example.com', 'ftp://example.com', 'example.com', 7]) {
+      say({ url });
+      const refusal = await bringBack(file).catch((error: Error) => error.message);
+      expect(refusal).toMatch(/originals\.json should say/);
+      expect(refusal).not.toContain('hidden');
+    }
+    expect(reach).not.toHaveBeenCalled();
+    for (const more of [{ url: 'http://192.0.2.1:1', allowHttp: true }, { url: 'https://example.com' }, { url: 'http://[::1]:1' }, { url: 'http://localhost:1' }]) {
+      say(more);
+      await expect(bringBack(file)).rejects.toThrow(/not here/);
+    }
+    expect(reach).toHaveBeenCalledTimes(4);
+    reach.mockRestore();
+    say({ url: 'https://example.com' });
+    fs.writeFileSync(tokenFile, 'hidden\nhidden');
+    const refusal = await bringBack(file).catch((error: Error) => error.message);
+    expect(refusal).toMatch(/should hold the token and nothing else/);
+    expect(refusal).not.toContain('hidden');
   });
 
   it('has the ones that were read last at hand, up to 2 GB, and nothing a killed program left', async () => {
