@@ -16,20 +16,40 @@ import { messageOf } from './text.js';
 const TOOLS = new Set(['search', 'search_facts', 'trace_fact', 'cross_project_insights', 'explore_graph']);
 const TOOL_MS = 5_000; // configurable-ok: a search takes one second there, two when the copy is new
 const PROMPT_MS = 1_200; // configurable-ok: the hook waits 3 s in all (ANSWER_WAIT_MS), and the index here needs some of it
-const REST_MS = 60_000; // configurable-ok: after a failure, so that not every question waits for it
+/** After a failure nobody asks for a while, so that not every question waits for it: this long, and twice as long after each further one. */
+const FIRST_REST_MS = 5_000; // configurable-ok
+const LONGEST_REST_MS = 60_000; // configurable-ok
+/** How long an answer that came while this process was busy with something else is given to be read. */
+const LATE_MS = 300; // configurable-ok
 const LONGEST_ANSWER_BYTES = 8 * 1024 * 1024; // configurable-ok
 /** An older copy than this is not asked: whatever makes it has stopped. */
 const OLDEST_COPY_MS = 24 * 3_600_000; // configurable-ok
 
 let restsUntil = 0;
+let failures = 0;
 /** When the copy was made, as far as the last answer told. */
 let copyOf: Date | undefined;
 /** For tests. */
-export const forgetElsewhere = (): void => { restsUntil = 0; copyOf = undefined; };
+export const forgetElsewhere = (): void => { restsUntil = 0; failures = 0; copyOf = undefined; };
 
 const isElsewhere = (): boolean =>
   // Another index than the usual one has no copy. The server that answers from a copy has its own path set: it asks nobody.
   isUsualDb() && Date.now() >= restsUntil && isSearchedElsewhere();
+
+/**
+ * Ends a request that takes too long. This process can be held up by a search or an indexing run for seconds: then the
+ * time is over before anybody has looked for the answer, which may have been there long ago.
+ */
+function patienceOf(ms: number): { signal: AbortSignal; end: () => void } {
+  const waiting = new AbortController();
+  const giveUp = (): void => waiting.abort(new Error(`no answer within ${ms} ms`));
+  const due = performance.now() + ms;
+  let timer = setTimeout(() => {
+    if (performance.now() - due > LATE_MS / 3) timer = setTimeout(giveUp, LATE_MS);
+    else giveUp();
+  }, ms);
+  return { signal: waiting.signal, end: () => clearTimeout(timer) };
+}
 
 async function textOf(answer: Response): Promise<string> {
   const parts: Uint8Array[] = [];
@@ -44,10 +64,11 @@ async function textOf(answer: Response): Promise<string> {
 /** What it answers, null when the index here has to do. */
 async function post<T>(route: string, body: unknown, headers: Record<string, string>, patience: number, take: (said: any) => T | null): Promise<T | null> {
   if (!isElsewhere()) return null;
+  const { signal, end } = patienceOf(patience);
   try {
     const { url, token } = otherComputer();
     const answer = await fetch(url + route, {
-      method: 'POST', redirect: 'error', signal: AbortSignal.timeout(patience), body: JSON.stringify(body),
+      method: 'POST', redirect: 'error', signal, body: JSON.stringify(body),
       headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json', accept: 'application/json, text/event-stream', ...headers },
     });
     if (answer.status === 503) return null; // busy just now
@@ -56,18 +77,24 @@ async function post<T>(route: string, body: unknown, headers: Record<string, str
     const at = new Date(answer.headers.get('x-copy-of') ?? NaN);
     if (!(Date.now() - at.getTime() < OLDEST_COPY_MS)) throw new Error(`its copy is of ${answer.headers.get('x-copy-of') ?? 'no known time'}`);
     copyOf = at;
+    failures = 0;
     return said;
   } catch (error) {
-    restsUntil = Date.now() + REST_MS;
+    const rest = Math.min(LONGEST_REST_MS, FIRST_REST_MS * 2 ** failures++);
+    restsUntil = Date.now() + rest;
     const why = messageOf(error instanceof Error && error.cause instanceof Error ? error.cause : error);
-    console.error(`[${new Date().toISOString()}] memory-bank: the other computer is not asked for ${REST_MS / 1000} s (${why})`);
+    console.error(`[${new Date().toISOString()}] memory-bank: the other computer is not asked for ${rest / 1000} s (${why})`);
     return null;
+  } finally {
+    end();
   }
 }
 
 const homeTold = (folder: string): { folder: string; home: ReturnType<typeof homeOf> } => ({ folder, home: homeOf(folder) });
 const two = (n: number): string => String(n).padStart(2, '0');
-const dayOf = (at: Date): string => `${at.getFullYear()}-${two(at.getMonth() + 1)}-${two(at.getDate())}`;
+/** The day a search counts a moment to: its `after` is compared with times of UTC. */
+const dayOf = (at: Date): string => at.toISOString().slice(0, 10);
+const clockOf = (at: Date): string => `${at.getFullYear()}-${two(at.getMonth() + 1)}-${two(at.getDate())} ${two(at.getHours())}:${two(at.getMinutes())}`;
 
 type Said = { content: Array<{ type: 'text'; text: string }> };
 
@@ -88,7 +115,7 @@ export async function askElsewhere(name: string, args: Record<string, unknown>, 
   });
   if (content === null) return null;
   const at = copyOf!;
-  const note = `_From a copy of the index, made ${dayOf(at)} ${two(at.getHours())}:${two(at.getMinutes())}. What came after that is not in it`
+  const note = `_From a copy of the index, made ${clockOf(at)}. What came after that is not in it`
     + `${name === 'search' ? `: search with after=${dayOf(at)} to look for it` : ''}._`;
   return { content: [...content, { type: 'text', text: note }] };
 }

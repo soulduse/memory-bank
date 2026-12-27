@@ -779,7 +779,7 @@
     "to": "digests.set"
   },
   {"id": "elsewhere-is-asked-of-another-index", "bugs": ["I-away-003"], "test": "test/asked-elsewhere.test.ts", "name": "another index is asked for", "source": "src/asked-elsewhere.ts", "from": "isUsualDb() && ", "to": ""},
-  {"id": "elsewhere-is-asked-without-rest", "bugs": ["I-away-003"], "test": "test/asked-elsewhere.test.ts", "name": "lets it rest for a minute", "source": "src/asked-elsewhere.ts", "from": "    restsUntil = Date.now() + REST_MS;\n", "to": ""},
+  {"id": "elsewhere-is-asked-without-rest", "bugs": ["I-away-003"], "test": "test/asked-elsewhere.test.ts", "name": "lets it rest for a while", "source": "src/asked-elsewhere.ts", "from": "    restsUntil = Date.now() + rest;\n", "to": ""},
   {"id": "elsewhere-has-any-copy", "bugs": ["I-away-003"], "test": "test/asked-elsewhere.test.ts", "name": "has an old copy", "source": "src/asked-elsewhere.ts", "from": "< OLDEST_COPY_MS)", "to": "< Infinity)"},
   {"id": "elsewhere-knows-of-today", "bugs": ["I-away-003"], "test": "test/asked-elsewhere.test.ts", "name": "newer than the copy", "source": "src/asked-elsewhere.ts", "from": "args.after >= dayOf(copyOf ?? new Date())", "to": "args.after > '9999'"},
   {"id": "elsewhere-knows-the-tags", "bugs": ["I-away-003"], "test": "test/asked-elsewhere.test.ts", "name": "looks for a tag", "source": "src/asked-elsewhere.ts", "from": " || args.tags !== undefined", "to": ""},

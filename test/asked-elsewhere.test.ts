@@ -24,7 +24,7 @@ vi.mock('../src/embeddings.js', () => import('./kit/embeddings.js'));
 const TOKEN = 'a-token-of-this-test';
 const PROMPT = 'why do we deploy on a monday and never on a friday';
 const minutesAgo = (n: number): string => new Date(Date.now() - n * 60_000).toISOString();
-const today = (): string => { const d = new Date(); return [d.getFullYear(), d.getMonth() + 1, d.getDate()].map((n) => String(n).padStart(2, '0')).join('-'); };
+const today = (): string => new Date().toISOString().slice(0, 10);
 interface Asked { url: string; token?: string; cwd?: string; home?: unknown; body: any }
 let m: Machine;
 let server: http.Server;
@@ -91,7 +91,8 @@ describe('a tool', () => {
     const cwd = path.join(m.home, 'tree');
     const [answer, note, ...rest] = await call('search', { query: 'deploys', limit: 3 }, cwd);
     expect([answer, rest]).toEqual(['from there', []]);
-    expect(note).toMatch(/copy of the index, made \d{4}-\d\d-\d\d \d\d:\d\d\..* search with after=\d{4}-\d\d-\d\d /);
+    expect(note).toMatch(/copy of the index, made \d{4}-\d\d-\d\d \d\d:\d\d\. /);
+    expect(note).toContain(`search with after=${copyOf!.slice(0, 10)} `); // what that finds: test 'newer than the copy'
     expect(asked).toEqual([{
       url: '/mcp', token: `Bearer ${TOKEN}`, cwd, home: { folder: cwd, home: { top: cwd, repository: path.join(m.home, 'repo') } },
       body: { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'search', arguments: { query: 'deploys', limit: 3 } } },
@@ -137,27 +138,52 @@ describe('a tool', () => {
     ['sends without end', () => { instead = (res) => res.writeHead(200, { 'x-copy-of': copyOf! }).end('x'.repeat(9 * 1024 * 1024)); }],
     ['has an old copy', () => { copyOf = minutesAgo(25 * 60); }],
     ['does not say of when its copy is', () => { copyOf = undefined; }],
-    ['does not answer', () => {
-      instead = () => {};
-      vi.spyOn(AbortSignal, 'timeout').mockImplementation(() => { const c = new AbortController(); setTimeout(() => c.abort(new Error('too late')), 30); return c.signal; });
-    }],
+    ['does not answer', () => { instead = () => {}; }],
     ['is gone', () => { settings({ url: 'http://127.0.0.1:1' }); }],
     ['is named wrongly', () => { settings({ url: 'http://10.1.2.3' }); }],
-  ])('answers here when the other computer %s, and lets it rest for a minute', async (_, prepare) => {
+  ])('answers here when the other computer %s, and lets it rest for a while', async (_, prepare) => {
     prepare();
     expect(await search()).toEqual([HERE]);
     const count = asked.length;
     instead = undefined;
     expect(await search()).toEqual([HERE]);
     expect(asked).toHaveLength(count);
-    expect(printed).toEqual([expect.stringMatching(/is not asked for 60 s \(.+\)$/)]);
+    expect(printed).toEqual([expect.stringMatching(/is not asked for 5 s \(.+\)$/)]);
     expect(printed.join()).not.toContain(TOKEN);
-    vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 61_000);
-    vi.mocked(AbortSignal.timeout).mockRestore?.();
+    vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 5_001);
     settings();
     copyOf = minutesAgo(1);
     answers['/mcp'] = () => said('from there');
     expect((await search())[0]).toBe('from there');
+  });
+
+  it('rests longer each time it fails again, a minute at most, and not after an answer', async () => {
+    let now = Date.now();
+    vi.spyOn(Date, 'now').mockImplementation(() => now);
+    const rests = async (count: number): Promise<number[]> => {
+      printed.length = 0;
+      for (let i = 0; i < count; i++) { now = 4e12 + 1e9 * asked.length; copyOf = new Date(now).toISOString(); await search(); }
+      return printed.map((text) => Number(/asked for (\d+) s/.exec(text)![1]));
+    };
+    instead = (res) => res.writeHead(500).end();
+    expect(await rests(6)).toEqual([5, 10, 20, 40, 60, 60]);
+    instead = undefined;
+    expect(await rests(1)).toEqual([]);
+    instead = (res) => res.writeHead(500).end();
+    expect(await rests(1)).toEqual([5]);
+  });
+
+  it('reads an answer that came while this process was held up', async () => {
+    let isThere: () => void;
+    const answered = new Promise<void>((done) => { isThere = done; });
+    // The other computer is in this process too: it answers, and in the same turn everything stands still past the time.
+    instead = (res) => {
+      res.writeHead(200, { 'x-copy-of': copyOf! }).end(JSON.stringify(answers['/inject']()));
+      setImmediate(() => { for (const from = performance.now(); performance.now() - from < 1_500;) { /* held up */ } isThere(); });
+    };
+    const [{ context }] = await Promise.all([inject(), answered]);
+    expect(context).toContain('deploys are on mondays');
+    expect(printed).toEqual([]);
   });
 
   it('answers here when the other computer is busy or fails at the question, and goes on asking it', async () => {

@@ -73,7 +73,7 @@ one is busy: say `"search": true` in that file. `search`, `search_facts`,
 then ask it first. The index here stays the one that is written to, and it
 answers whatever the other computer does not answer within 5 seconds (1.2 for a
 prompt), or answers from a copy that is more than a day old. After a failure
-nobody asks for a minute. A search with `after` on or behind the day of the copy,
+nobody asks for 5 seconds, and longer each time it fails again, up to a minute. A search with `after` on or behind the day of the copy,
 a search by tags, `read` and the tools that write are always done here. An answer
 from the copy ends with a line that says when the copy was made.
 Making the copy and serving it is up to a program of your own. It runs this

@@ -5,6 +5,13 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.12.1] - 2026-12-28
+
+### 포크(soulduse) 고침
+
+- 다른 컴퓨터에 먼저 묻는 검색(1.12.0): 이 프로세스가 다른 일로 몇 초 멈춰 있던 사이에 온 답을 늦었다고 버리지 않는다. 실패한 뒤 쉬는 시간은 5초에서 시작해 이어서 실패할 때마다 두 배로, 1분까지 늘고, 답을 받으면 처음으로 돌아간다(전에는 한 번만 늦어도 1분을 묻지 않았다).
+- 복사본보다 새것을 찾는 검색인지, 그리고 답 끝에 알려 주는 `after` 날짜를 검색과 같은 UTC 날짜로 센다. 한국에서는 자정부터 아침 9시까지 하루가 어긋났다.
+
 ## [1.12.0] - 2026-12-27
 
 ### 포크(soulduse) 추가
