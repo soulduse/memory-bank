@@ -2,11 +2,14 @@ import fs from 'node:fs';
 import { archiveChunks, identityOf, readAt, resolveArchiveFile, statOf } from './archive-io.js';
 import { archivedIdentity, bringBack, keptElsewhere } from './kept-elsewhere.js';
 import { takeLock } from './pid-lock.js';
+import { cloneFile } from './proc.js';
 
 /** Copying conversations into the archive: what was archived once is never lost, whatever becomes of its source. */
 
 const FIRST_BYTES = 4 * 1024; // configurable-ok
 const LAST_BYTES = 64 * 1024; // configurable-ok
+/** How much is appended at a time, for it is in memory in one piece; and from which size on a program is started to copy. */
+export const COPYING = { pieceBytes: 64 * 1024 * 1024, cloneFromBytes: 16 * 1024 * 1024 }; // configurable-ok
 
 /**
  * What a file holds up to some place, by its first and its last bytes there. A transcript begins with ids and times of
@@ -63,10 +66,12 @@ const timesFor = ({ stat, forms }: Change): [number, number] =>
 
 /** Put a copy of the source in the place of the archived file, if it has all that this one has. Readers see one or the other, whole. */
 function replace(change: Change): void {
-  const { source, file, forms, held } = change;
+  const { source, stat, file, forms, held } = change;
   const staged = `${file}.tmp`;
   try {
-    fs.copyFileSync(source, staged, fs.constants.COPYFILE_FICLONE);
+    fs.rmSync(staged, { force: true }); // of a run that was killed: nothing is cloned over a file
+    const isCloned = Number(stat.size) >= COPYING.cloneFromBytes && cloneFile(source, staged);
+    if (!isCloned) fs.copyFileSync(source, staged, fs.constants.COPYFILE_FICLONE);
     fs.chmodSync(staged, 0o600);
     fs.utimesSync(staged, ...timesFor(change));
     if ((!held || holds(staged, held)) && isStill(file, forms)) fs.renameSync(staged, file);
@@ -75,22 +80,19 @@ function replace(change: Change): void {
   }
 }
 
-const ADDED_BYTES_MAX = 64 * 1024 * 1024; // configurable-ok: they are in memory in one piece
-
 /** Only to a file as this program makes them: one with a second name may be a backup, which has to stay as it is. */
-const canAppend = (archived: fs.BigIntStats | undefined, added: number): boolean =>
-  archived?.nlink === 1n && (archived.mode & 0o777n) === 0o600n && added <= ADDED_BYTES_MAX;
+const canAppend = (archived: fs.BigIntStats | undefined): boolean => archived?.nlink === 1n && (archived.mode & 0o777n) === 0o600n;
 
 /**
- * Write what the source has more behind what the archived file has: a session of hundreds of megabytes grows by some
- * kilobytes at a time. Wherever this stops, the file holds the beginning of its source, and the next run goes on.
- * Returns what the file is then.
+ * Write what the source has more behind what the archived file has, or the next piece of it: a session of gigabytes
+ * grows by some megabytes at a time. Wherever this stops, the file holds the beginning of its source, and the next run
+ * goes on. Returns what the file is then.
  */
 function append(change: Change, from: number): string | undefined {
   const { source, stat, file, forms } = change;
   const fd = fs.openSync(file, 'r+');
   try {
-    const more = readAt(source, (read) => read(from, Number(stat.size) - from));
+    const more = readAt(source, (read) => read(from, Math.min(Number(stat.size) - from, COPYING.pieceBytes)));
     if (identityOf(statOf(source)) !== identityOf(stat) || !isStill(file, forms)) return undefined;
     for (let done = 0; done < more.length;) done += fs.writeSync(fd, more, done, more.length - done, from + done);
     fs.futimesSync(fd, ...timesFor(change));
@@ -99,6 +101,9 @@ function append(change: Change, from: number): string | undefined {
     fs.closeSync(fd);
   }
 }
+
+/** How often in a row the source or the archived file may have changed in the meantime. */
+const TRIES = 3; // configurable-ok
 
 export interface Archived {
   file: string;
@@ -118,7 +123,7 @@ export interface Archived {
  * Times say nothing here: a compressor sets its own, and disks round them. A copy is made when it is found there:
  * versions before this one know of no lock and may have put one of theirs in its place.
  */
-export async function archiveConversation(source: string, wanted: string, taken: ReadonlySet<string> = new Set(), tries = 3): Promise<Archived> {
+export async function archiveConversation(source: string, wanted: string, taken: ReadonlySet<string> = new Set(), tries = TRIES): Promise<Archived> {
   const stat = fs.statSync(source, { bigint: true });
   const size = Number(stat.size);
   for (let n = 1; ; n++) {
@@ -140,12 +145,14 @@ export async function archiveConversation(source: string, wanted: string, taken:
     let appended: string | undefined;
     try {
       const change = { source, stat, file, forms, held };
-      if (held && isPlain && canAppend(forms[1], size - held.length)) appended = append(change, held.length);
+      if (held && isPlain && canAppend(forms[1])) appended = append(change, held.length);
       else replace(change);
     } finally {
       lock.release();
     }
-    const found = await archiveConversation(source, wanted, taken, tries - 1);
+    // A piece with more behind it got there: a session that is written to all the while has as many tries for the next one.
+    const hasMore = appended !== undefined && size - held!.length > COPYING.pieceBytes;
+    const found = await archiveConversation(source, wanted, taken, hasMore ? TRIES : tries - 1);
     return { ...found, copied: true, before: found.before === appended ? before : found.before };
   }
 }

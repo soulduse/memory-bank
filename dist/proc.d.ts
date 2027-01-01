@@ -1,5 +1,10 @@
 /** Whether there is a process with that pid. One of another user (started with sudo) must not be signalled, but it is there. */
 export declare function isRunning(pid: number): boolean;
+/**
+ * Copy a file on macOS so that both have the same blocks on the disk until one of them is changed. False where that is
+ * not to be had. Node has no call for it: on macOS its COPYFILE_FICLONE writes every byte again.
+ */
+export declare const cloneFile: (source: string, to: string) => boolean;
 /** The command line of a process, whole. */
 export declare const commandLineOf: (pid: number) => string;
 /**

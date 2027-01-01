@@ -126,8 +126,9 @@ function isRunning(pid) {
     return error.code === "EPERM";
   }
 }
+var PLAIN_ENV = { PATH: "/bin:/usr/bin", LC_ALL: "C", TZ: "UTC" };
 var ps = (pid, ...fields) => spawnSync2("ps", ["-ww", ...fields.flatMap((field) => ["-o", `${field}=`]), "-p", String(pid)], {
-  env: { PATH: "/bin:/usr/bin", LC_ALL: "C", TZ: "UTC" },
+  env: PLAIN_ENV,
   encoding: "utf8",
   timeout: 2e3
 }).stdout?.trim() ?? "";

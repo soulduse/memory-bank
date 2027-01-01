@@ -13,10 +13,17 @@ export function isRunning(pid) {
         return error.code === 'EPERM';
     }
 }
+/** The same for every process that asks, whatever its own is. */
+const PLAIN_ENV = { PATH: '/bin:/usr/bin', LC_ALL: 'C', TZ: 'UTC' };
 /** What `ps` says about one process; '' when there is none or `ps` cannot say. */
 const ps = (pid, ...fields) => spawnSync('ps', ['-ww', ...fields.flatMap((field) => ['-o', `${field}=`]), '-p', String(pid)], {
-    env: { PATH: '/bin:/usr/bin', LC_ALL: 'C', TZ: 'UTC' }, encoding: 'utf8', timeout: 2_000,
+    env: PLAIN_ENV, encoding: 'utf8', timeout: 2_000,
 }).stdout?.trim() ?? '';
+/**
+ * Copy a file on macOS so that both have the same blocks on the disk until one of them is changed. False where that is
+ * not to be had. Node has no call for it: on macOS its COPYFILE_FICLONE writes every byte again.
+ */
+export const cloneFile = (source, to) => process.platform === 'darwin' && spawnSync('/bin/cp', ['-c', source, to], { env: PLAIN_ENV, stdio: 'ignore' }).status === 0;
 /** The command line of a process, whole. */
 export const commandLineOf = (pid) => ps(pid, 'command');
 /**

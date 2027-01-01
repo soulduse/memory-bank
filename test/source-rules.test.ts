@@ -44,7 +44,7 @@ const RULES: Rule[] = [
     'src/test-guard.ts': 'settings of the server: a relative one was made absolute before the server started',
   }],
   ['starts a process', /'(node:)?(child_process|worker_threads|cluster)'/, ["import { spawn } from 'node:child_process';"], ["import net from 'node:net';"], {
-    'src/proc.ts': 'ps, with an environment of its own, and the workers, which are of its own index',
+    'src/proc.ts': 'ps and cp, with an environment of their own, and the workers, which are of its own index',
     'src/node-abi.ts': 'a server only reads an error with it',
   }],
   ['asks a model', /'@anthropic-ai\//, ["import { query } from '@anthropic-ai/claude-agent-sdk';"], [], { 'src/llm.ts': 'with the settings of the call' }],

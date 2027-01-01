@@ -1,3 +1,8 @@
+/** How much is appended at a time, for it is in memory in one piece; and from which size on a program is started to copy. */
+export declare const COPYING: {
+    pieceBytes: number;
+    cloneFromBytes: number;
+};
 export interface Archived {
     file: string;
     /** What the source and the archived file were when the one had all that the other has. */

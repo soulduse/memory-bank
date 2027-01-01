@@ -5,6 +5,14 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.12.2] - 2027-01-01
+
+### 포크(soulduse) 고침
+
+- 대화가 지난번 뒤로 64MB 넘게 자랐으면 보관본 전체를 새로 복사하고 색인도 처음부터 다시 읽었다. 이제 늘어난 만큼만 64MB 씩 이어 적고, 색인은 읽던 곳부터 잇는다. 1GB 대화가 300MB 자란 뒤의 복사가 3.5초에서 0.4초가 됐다.
+- macOS 에서 16MB 이상인 대화를 처음 보관할 때 원본과 디스크 자리를 나눠 쓰는 복제(`cp -c`)를 한다. Node 의 복사는 macOS 에서 모든 바이트를 새로 적어, 큰 대화가 디스크를 두 벌 차지했다.
+- 원본 저장소의 새 것(대시보드에 적어 둔 프로젝트 묶음 하나를 뺌, 소개 그림 교체)을 합쳤다.
+
 ## [1.12.1] - 2026-12-28
 
 ### 포크(soulduse) 고침

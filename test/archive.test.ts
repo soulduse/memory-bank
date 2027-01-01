@@ -18,8 +18,12 @@ vi.mock('node:fs', async (original) => {
   const module = { ...real, ...Object.fromEntries(steps) };
   return { ...module, default: module };
 });
+vi.mock('node:child_process', async (original) => {
+  const real = await original<typeof import('node:child_process')>();
+  return { ...real, spawnSync: (...args: unknown[]) => disk.step(real.spawnSync as Step, args, 'spawnSync') };
+});
 
-import { archiveConversation } from '../src/archive-copy.js';
+import { archiveConversation, COPYING } from '../src/archive-copy.js';
 import {
   archiveChunks, archiveTrailingBytes, readArchiveFile, readArchiveLineRange, readResolvedArchiveFile, removeAllSummaries, summaryPathFor,
   unpackedLimit,
@@ -351,7 +355,8 @@ describe('what is read of a file', () => {
 });
 
 describe('a copy in the archive', () => {
-  afterEach(() => { disk.step = disk.plain; });
+  const usual = { ...COPYING };
+  afterEach(() => { disk.step = disk.plain; Object.assign(COPYING, usual); });
   /** Longer than what is compared of a file at its beginning and at its end. */
   const messages = Array.from({ length: 250 }, (_, i) => line('user', `${i} ${'y'.repeat(200)}`));
   const long = `${JSON.stringify({ id: 'a', text: 'x'.repeat(5000) })}\n${messages.join('')}`;
@@ -401,6 +406,60 @@ describe('a copy in the archive', () => {
     }
   });
 
+  /** What was done to the disk in the meantime: the names of the steps, and of a program that was started what it was told. */
+  const stepsOf = async (work: () => Promise<unknown>, step: Step = disk.plain): Promise<string[]> => {
+    const names: string[] = [];
+    disk.step = (run, args, name) => { names.push(name === 'spawnSync' ? [args[0], ...args[1]].join(' ') : name); return step(run, args, name); };
+    await work().finally(() => { disk.step = disk.plain; });
+    return names;
+  };
+  it('grows by what the source has more, however much that is: no byte is copied again, and the index goes on where it was', async () => {
+    for (const pieceBytes of [usual.pieceBytes, 30_000, 7_000, 1_000]) {
+      COPYING.pieceBytes = pieceBytes;
+      const [source, file] = [write(long), conversation()];
+      put(file, false, less);
+      const [first, { ino }] = [archivedIdentity(file), fs.statSync(file)];
+      let made: unknown;
+      const steps = await stepsOf(async () => { made = await archiveConversation(source, file); });
+      expect(made, `${pieceBytes}`).toMatchObject({ file, before: first, archived: archivedIdentity(file), copied: true });
+      expect(fs.readFileSync(file, 'utf8')).toBe(long);
+      expect(steps.filter((name) => name === 'writeSync').length).toBe(Math.ceil((long.length - less.length) / pieceBytes));
+      expect([steps.includes('copyFileSync'), fs.statSync(file).ino]).toEqual([false, ino]);
+    }
+  });
+  it('grows to the end of a source that is written to while each piece is copied', async () => {
+    COPYING.pieceBytes = 2_000;
+    const [source, file] = [write(long), conversation()];
+    put(file, false, less);
+    const first = archivedIdentity(file);
+    let opened = 0;
+    const isWritten: Step = (run, args, name) => {
+      if (name === 'openSync' && args[1] === 'r+' && ++opened % 3 > 0 && opened < 60) fs.appendFileSync(source, line('user', 'more'));
+      return run(...args);
+    };
+    let made: unknown;
+    await stepsOf(async () => { made = await archiveConversation(source, file); }, isWritten);
+    expect(opened).toBeGreaterThan(20);
+    expect(made).toMatchObject({ file, before: first, archived: archivedIdentity(file) });
+    expect(fs.readFileSync(file, 'utf8')).toBe(fs.readFileSync(source, 'utf8'));
+  });
+  it.skipIf(process.platform !== 'darwin')('is a clone when it is large, on macOS too, where Node makes none: also through a link and over what a killed run has left', async () => {
+    for (const [cloneFromBytes, canClone] of [[1, true], [long.length, true], [long.length, false], [long.length + 1, true]] as const) {
+      COPYING.cloneFromBytes = cloneFromBytes;
+      const [target, file] = [write(long), conversation()];
+      const source = path.join(folder(), 'link.jsonl');
+      fs.symlinkSync(target, source);
+      fs.writeFileSync(`${file}.tmp`, 'half');
+      const cannot: Step = (run, args, name) => (name === 'spawnSync' ? { status: 1 } : run(...args));
+      const steps = await stepsOf(() => archiveConversation(source, file), canClone ? disk.plain : cannot);
+      const isAsked = cloneFromBytes <= long.length;
+      expect(steps.filter((name) => name.startsWith('/bin/cp'))).toEqual(isAsked ? [`/bin/cp -c ${source} ${file}.tmp`] : []);
+      expect(steps.includes('copyFileSync')).toBe(!isAsked || !canClone);
+      expect([fs.readFileSync(file, 'utf8') === long, fs.lstatSync(file).isFile(), fs.statSync(file).mode & 0o777]).toEqual([true, true, 0o600]);
+      expect(filesNextTo(file)).toEqual([file]);
+    }
+  });
+
   /** A write takes only half of what it is given; then the disk may be full. */
   const halfWrites = (isFull: boolean): Step => (run, args, name) => {
     if (name !== 'writeSync') return run(...args);
@@ -429,7 +488,9 @@ describe('a copy in the archive', () => {
     'another run archives it': (source, file) => archiveConversation(source, file).catch(() => {}),
   };
   it.each(Object.entries(HAPPENINGS))('has all it had and nothing else than its source, whatever happens between any two steps, and is what it says: %s', async (_, happens) => {
-    for (const isPacked of [false, true]) for (let step = 1, isOver = false; !isOver; step++) {
+    for (const way of ['in one piece', 'in pieces', 'packed', 'packed, and cloned']) for (let step = 1, isOver = false; !isOver; step++) {
+      const isPacked = way.startsWith('packed');
+      Object.assign(COPYING, usual, way === 'in pieces' && { pieceBytes: 12_000 }, way.endsWith('cloned') && { cloneFromBytes: 1 });
       const [source, file] = [write(long), conversation()];
       put(file, isPacked, less);
       const first = archivedIdentity(file);
@@ -450,7 +511,7 @@ describe('a copy in the archive', () => {
       await other;
       disk.step = disk.plain;
       isOver = steps < step;
-      const where = `step ${step}${isPacked ? ', packed' : ''}`;
+      const where = `step ${step}, ${way}`;
       const texts = archivedNextTo(file);
       expect(filesNextTo(file).filter((name) => !/\.jsonl(\.zst)?$/.test(name)), where).toEqual([]);
       expect(kept.filter((text) => !texts.some((now) => now.startsWith(text))), where).toEqual([]);
