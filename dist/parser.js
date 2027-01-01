@@ -10,10 +10,22 @@ function effortOf({ effort, reasoning_effort: reasoning, thinkingMetadata }) {
 function modelOf({ message: { model } }) {
     return typeof model === 'string' && model && model !== '<synthetic>' ? model : undefined;
 }
+/**
+ * A record of a transcript as the message it is. One that is sent while Claude is at work, and that the running turn takes
+ * in, gets no `user` line: Claude Code writes it down as an attachment. The notices of background tasks and what other
+ * agents report come in the same way, and no person said them: such a report can quote a marker that would take the whole
+ * conversation out (conversation-guard.ts). Every other record stays what it is.
+ */
+export function asMessage(record) {
+    const queued = record?.type === 'attachment' ? record.attachment : undefined;
+    if (queued?.type !== 'queued_command' || queued.commandMode !== 'prompt' || (queued.origin?.kind ?? 'human') !== 'human')
+        return record;
+    return { ...record, type: 'user', message: { role: 'user', content: queued.prompt }, cutsIn: true };
+}
 /** What a line says; undefined for records of other kinds and for lines that cannot be read (one may still be written). */
 function messageIn(line) {
     try {
-        const entry = JSON.parse(lineText(line));
+        const entry = asMessage(JSON.parse(lineText(line)));
         if (entry.type !== 'user' && entry.type !== 'assistant')
             return undefined;
         const { role, content } = entry.message;
@@ -29,12 +41,13 @@ function messageIn(line) {
 }
 const BETWEEN_ANSWERS = '\n\n';
 /** The ids are made of the place in the file: read again, the same turn has the same ones, and one that has grown a new one. */
-function closed({ answers, tools, ...turn }) {
+function closed({ answers, tools, cutsIn, ...turn }, cutAt) {
     const id = createHash('md5').update(`${turn.archivePath}:${turn.lineStart}-${turn.lineEnd}`).digest('hex');
     let start = 0;
     return {
         ...turn,
         id,
+        cutAt,
         assistantMessage: answers.map(({ text }) => text).join(BETWEEN_ANSWERS),
         toolCalls: tools.length > 0 ? tools.map((tool, i) => ({ ...tool, id: `${id}:${i}`, exchangeId: id })) : undefined,
         assistantLines: answers.map(({ text, line }) => {
@@ -45,17 +58,18 @@ function closed({ answers, tools, ...turn }) {
     };
 }
 /**
- * The turns of a transcript that have an answer. `from`: begin at that line, the one of a message that begins a turn
- * (ParseObserver.turnStart). Nothing goes over from one turn to the next, so they are the same as when the whole file
- * is read. A message without a time gets the one the file was last written at.
+ * The turns of a transcript that have an answer. One that came while the agent was at work counts without one too, and so
+ * does the one it cut short: what is said after both answers both. `from`: begin at that line, the one of a message that
+ * begins a turn (ParseObserver.turnStart). Nothing goes over from one turn to the next, so they are the same as when the
+ * whole file is read. A message without a time gets the one the file was last written at.
  */
 export async function parseConversation(filePath, projectName, archivePath, observer = {}, from = FILE_START) {
     const exchanges = [];
     const undated = statArchiveFile(filePath)?.mtime.toISOString() ?? '';
     let turn;
-    const close = () => {
-        if (turn && turn.answers.length > 0)
-            exchanges.push(closed(turn));
+    const close = (cutAt) => {
+        if (turn && (turn.answers.length > 0 || turn.cutsIn || cutAt))
+            exchanges.push(closed(turn, cutAt));
     };
     for await (const lines of archiveLines(archiveChunks(filePath, from.offset), from)) {
         for (const at of lines) {
@@ -69,11 +83,11 @@ export async function parseConversation(filePath, projectName, archivePath, obse
             if (!text.trim() && tools.length === 0)
                 continue;
             if (role === 'user') {
-                close();
+                close(entry.cutsIn && at.line);
                 observer.turnStart?.({ line: at.line, offset: at.offset });
                 const { disabled, triggers } = entry.thinkingMetadata ?? {};
                 turn = {
-                    project: projectName, archivePath, lineStart: at.line, lineEnd: at.line,
+                    cutsIn: entry.cutsIn, project: projectName, archivePath, lineStart: at.line, lineEnd: at.line,
                     userMessage: text, timestamp: entry.timestamp || undated, answers: [], tools: [],
                     parentUuid: entry.parentUuid, isSidechain: entry.isSidechain, sessionId: entry.sessionId,
                     cwd: entry.cwd, gitBranch: entry.gitBranch, claudeVersion: entry.version, codingAgent: entry.codingAgent,

@@ -33,6 +33,8 @@ export interface ConversationExchange {
         start: number;
         line: number;
     }>;
+    /** From the parser, not stored: the line of the message that came while the agent was at work on this turn. The turn ends before it. */
+    cutAt?: number;
 }
 /** The part of a turn that matched a search: what a result shows, and where to read around it. */
 export interface MatchedPassage {

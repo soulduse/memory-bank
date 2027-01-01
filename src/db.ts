@@ -99,7 +99,8 @@ interface StoredTurn {
 /**
  * Write a turn with its vector, tool calls and passages, in the place of what the index had of it: a turn that has
  * grown since has a new id, and its shorter snapshot goes. Returns false, with nothing written, when the turn is there
- * already in a longer state - a process that read the file earlier than another may write later.
+ * already in a longer state - a process that read the file earlier than another may write later. One that goes beyond the
+ * message that cut the turn short is no later state: older versions did not see that message, and took the answer to it for this turn's.
  */
 export function insertExchange(
   db: Database.Database,
@@ -115,7 +116,8 @@ export function insertExchange(
       SELECT id, line_end, user_message, assistant_message, embedding_version FROM exchanges
       WHERE (archive_path = ? AND line_start = ?) OR id = ?
     `).all(exchange.archivePath, exchange.lineStart, exchange.id) as StoredTurn[];
-    if (stored.some((other) => other.line_end > exchange.lineEnd && isBeginningOf(exchange, other))) return false;
+    const isLater = (other: StoredTurn): boolean => other.line_end > exchange.lineEnd && !(exchange.cutAt && other.line_end > exchange.cutAt);
+    if (stored.some((other) => isLater(other) && isBeginningOf(exchange, other))) return false;
     const vector = embedding ?? vectorOfSameText(db, exchange, stored);
     const agent = exchange.codingAgent || db.prepare('SELECT coding_agent FROM exchanges WHERE archive_path = ? LIMIT 1').pluck().get(exchange.archivePath);
     for (const { id } of stored) {

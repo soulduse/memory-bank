@@ -31,6 +31,8 @@ export interface ConversationExchange {
   toolCalls?: ToolCall[];
   /** From the parser, not stored: where each message of the answer starts in `assistantMessage`, and its line in the transcript. */
   assistantLines?: Array<{ start: number; line: number }>;
+  /** From the parser, not stored: the line of the message that came while the agent was at work on this turn. The turn ends before it. */
+  cutAt?: number;
 }
 
 /** The part of a turn that matched a search: what a result shows, and where to read around it. */

@@ -5,6 +5,13 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.13.0] - 2027-01-01
+
+### 포크(soulduse) 추가
+
+- 에이전트가 일하는 중에 보낸 메시지를 색인하고, `read` 와 내보내기에 보여 준다. Claude Code 는 그런 메시지를 `user` 줄이 아니라 `queued_command` 첨부로 적어, 지금까지는 검색에 나오지 않았고 그 뒤의 답은 앞선 메시지의 답으로 묶였다. 뒤에서 돌던 작업이 끝났다는 알림은 전처럼 색인하지 않는다. 원본 저장소의 [#8](https://github.com/jung-wan-kim/memory-bank/pull/8)(treylom)을 이 포크에 맞춰 가져왔다.
+- 색인 규칙이 바뀌어 다음 동기화가 이 컴퓨터에 있는 대화를 한 번 다시 읽는다. 다른 컴퓨터에 둔 대화는 받아 오지 않고, 전에 색인한 그대로 둔다.
+
 ## [1.12.2] - 2027-01-01
 
 ### 포크(soulduse) 고침

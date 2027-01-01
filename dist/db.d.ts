@@ -14,7 +14,8 @@ export declare const TOOL_INPUT_MAX_CHARS = 1000;
 /**
  * Write a turn with its vector, tool calls and passages, in the place of what the index had of it: a turn that has
  * grown since has a new id, and its shorter snapshot goes. Returns false, with nothing written, when the turn is there
- * already in a longer state - a process that read the file earlier than another may write later.
+ * already in a longer state - a process that read the file earlier than another may write later. One that goes beyond the
+ * message that cut the turn short is no later state: older versions did not see that message, and took the answer to it for this turn's.
  */
 export declare function insertExchange(db: Database.Database, exchange: ConversationExchange, 
 /** null: it comes later (fillVectors), and until then the turn is found by its words. */
